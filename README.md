@@ -128,12 +128,12 @@ menuconfig under *rammp-mobility*). A project uses one of the two throughout.
   `atan2` may differ in the last digit. A program that uses the inline functions
   of the headers should be compiled with `-ffp-contract=off` too.)
 - **Float** is for a microcontroller, whose floating point unit has no double.
-  Beside double for millions of random steps, each levelling its own robot, the
-  legs' heights were within 0.005 cm of each other in 99 % of cases, and within
-  0.15 cm in 99.9 %, the oddest robots included. Now and then a decision at a
-  limit falls the other way in one of them (the roll of a cross fall carried, or
-  left): the legs were then a few centimetres apart for some seconds. Either is
-  a run the law allows.
+  Beside double for millions of random steps, on robots and tunings of every
+  kind, each levelling its own, the legs' heights were within 0.01 cm of each
+  other in 99 % of cases, and within 0.3 cm in 99.9 %. Now and then a decision
+  at a limit falls the other way in one of them (the roll of a cross fall
+  carried, or left): the legs were then up to 10 cm apart, for up to half a
+  minute. Either is a run the law allows.
 
 [`example/esp_idf`](example/esp_idf) runs the law on an ESP32 and prints what a
 step costs:
