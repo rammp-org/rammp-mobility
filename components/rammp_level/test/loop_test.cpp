@@ -1832,6 +1832,32 @@ TEST_CASE("Level.Loop.MotionSenseIsAsGoodAfterADay") {
   }
 }
 
+// Catches: the angle between two headings read off an arc cosine in float, where a frame's turn is
+// lost in the rounding: a robot standing still, whichever way it looks, would read as turning by
+// some degrees a second, and the ground gate would let that much of a knock through as ground.
+TEST_CASE("Level.Loop.MotionSenseReadsASlowTurn") {
+  using namespace rammp::level;
+
+  for (const double frame : {1.0 / 1000.0, 1.0 / 100.0, 1.0 / 60.0}) {
+    for (const double turning : {0.0, 5.0, -90.0}) {
+      double most_off = 0.0;
+      for (int way = 0; way < 360; way += 7) {
+        MotionSense motion;
+        for (int index = 0; index < 20; ++index) {
+          const double angle = deg_to_rad(way + turning * index * frame);
+          motion.tick(Vec3d{}, cast<Real>(Vec2d(std::cos(angle), std::sin(angle))), index * frame);
+          if (index > 0) {
+            most_off = max(most_off, abs(motion.get_yaw_rate_deg_per_sec() - abs(turning)));
+          }
+        }
+      }
+      check(text("%.0f a second, turning at %.0f deg/s: read to within %.4f", 1.0 / frame, turning,
+                 most_off),
+            most_off <= 0.05);
+    }
+  }
+}
+
 // Catches: a cap that stops the robot. The drive it asks is a speed loop: asked for much less than
 // the speed the robot has, it brakes through what was asked. So the speed asked is led down from
 // the speed there is (never more than a fifth of it and 5 cm/s under), the last of the way gently;

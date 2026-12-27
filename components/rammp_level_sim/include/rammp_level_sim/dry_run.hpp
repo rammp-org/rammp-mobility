@@ -174,6 +174,10 @@ Robot make_two_drive_pairs_robot();
 
 // ---- the rest solve ----
 
+/** The most wheels a made-up robot can have: a pair on each of its legs. solve_rest finds no rest,
+ *  and run does not run, with more (or with more than kMaxLegs legs). */
+constexpr int kMaxWheels = 2 * kMaxLegs;
+
 /** Where a robot comes to rest on a ground. */
 struct RestPose {
   /** The chassis origin's height (cm, world) and the chassis' attitude
@@ -182,8 +186,8 @@ struct RestPose {
   Vec2d attitude_deg = Vec2d{};
   /** Each bottom's height over the ground (cm, 0 or more) and whether it
    *  touches (within kRestTouchCm), in the bottoms' order. */
-  FixedVector<double, 8> gap_cm;
-  FixedVector<bool, 8> on_ground;
+  FixedVector<double, kMaxWheels> gap_cm;
+  FixedVector<bool, kMaxWheels> on_ground;
   int touching = 0;
   /** A rest was found: the bottoms that touch hold the centre of mass.
    *  False when the robot would tip over (the pose is then the last

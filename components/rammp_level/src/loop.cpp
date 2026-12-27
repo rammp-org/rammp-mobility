@@ -915,6 +915,19 @@ bool Divergence::tick(Real error_deg, const Vec2 &attitude_deg, const Vec2 &corr
   }
   return diverged_;
 }
+namespace MotionSenseImpl {
+/** The angle between two headings (rad, 0 or more). In float by both of their products: near 1 an
+ *  arc cosine has only half of a float's digits, and a heading that stands still would read as one
+ *  that turns. (In double there are digits enough, and the numbers stay what they were.) */
+static Real turned_rad(const Vec2 &now, const Vec2 &before) {
+  if constexpr (kSinglePrecision) {
+    return atan2(abs(cross(before, now)), dot(now, before));
+  } else {
+    return acos(clamp(dot(now, before), -1.0, 1.0));
+  }
+}
+} // namespace MotionSenseImpl
+
 Real MotionSense::tick(const Vec3d &position_cm, const Vec2 &heading, double sample_seconds) {
   moved_ = 0.0;
   backwards_ = false;
@@ -946,7 +959,7 @@ Real MotionSense::tick(const Vec3d &position_cm, const Vec2 &heading, double sam
     // from pitch into roll under a robot that has gone nowhere.
     const bool headings = !nearly_zero(heading) && !nearly_zero(last_heading_);
     yaw_rate_deg_per_sec_ =
-        headings ? rad_to_deg(acos(clamp(dot(heading, last_heading_), -1.0, 1.0))) / since : 0.0;
+        headings ? rad_to_deg(MotionSenseImpl::turned_rad(heading, last_heading_)) / since : 0.0;
   }
   last_position_ = position_cm;
   last_heading_ = heading;

@@ -45,9 +45,10 @@ using std::abs, std::atan, std::atan2, std::ceil, std::cos, std::floor, std::sin
 
 /**
  * @brief The larger of two.
- * @details b when either is not a number, so max(reading, limit) is the limit
- * when the reading is no reading. (std::max gives a.) The laws are written for
- * this.
+ * @details b when either is not a number, so max(reading, limit) is the limit when the reading is
+ * no reading. (std::max gives a.) That is a second line of defence and not the first: a compiler
+ * told that there are no such values (fast math) may take either. What comes in from a sensor is
+ * asked for with is_finite, which holds there too.
  */
 template <typename A, typename B> constexpr auto max(const A &a, const B &b) {
   using T = std::common_type_t<A, B>;

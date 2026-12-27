@@ -70,7 +70,7 @@ Turned turn_point(const Turn &turn, const Vec3d &point) {
   return out;
 }
 
-using Row = FixedVector<double, 8>;
+using Row = FixedVector<double, kMaxWheels>;
 
 /**
  * The lowest rest of the linearised problem: minimise
@@ -145,7 +145,7 @@ void load_shares(std::span<const Vec3d> bottoms, const RestPose &pose, double ya
                               deg_to_rad(yaw_deg));
   const Vec3d centre = turn_point(turn, centre_of_mass).world;
 
-  FixedVector<Vec2d, 8> arm;
+  FixedVector<Vec2d, kMaxWheels> arm;
   arm.assign(num, Vec2d{});
   double sx = 0.0;
   double sy = 0.0;
@@ -315,6 +315,10 @@ bool solve_rest(std::span<const Vec3d> bottoms, GroundRef ground, const Vec2d &c
   // Worked out in a local: Warm may well be Out.
   const int num = count(bottoms);
   RestPose rest;
+  if (num > kMaxWheels) {
+    out = std::move(rest);
+    return false;
+  }
   rest.gap_cm.assign(num, 0.0);
   rest.on_ground.assign(num, false);
   if (num == 0) {
@@ -402,12 +406,12 @@ bool solve_rest(std::span<const Vec3d> bottoms, GroundRef ground, const Vec2d &c
 }
 
 Result run(const Robot &robot, GroundRef ground, const Options &options) {
-  using LawLegs = FixedVector<LegReach, 8>;
-  using Mask = FixedVector<bool, 8>;
+  using LawLegs = FixedVector<LegReach, kMaxLegs>;
+  using Mask = FixedVector<bool, kMaxLegs>;
 
   Result result;
   const int num_legs = count(robot.legs);
-  if (num_legs == 0) {
+  if (num_legs == 0 || num_legs > kMaxLegs) {
     return result;
   }
   // A copy: an event may change what level means on the way
@@ -438,10 +442,10 @@ Result run(const Robot &robot, GroundRef ground, const Options &options) {
   LegValues sag_cm;
   LegValues gain;
   LegValues stall_until;
-  FixedVector<rammp::motion::Follower, 8> followers;
+  FixedVector<rammp::motion::Follower, kMaxLegs> followers;
   followers.resize(num_legs);
-  FixedVector<Vec3d, 8> bottoms;
-  FixedVector<int, 8> bottom_leg;
+  FixedVector<Vec3d, kMaxWheels> bottoms;
+  FixedVector<int, kMaxWheels> bottom_leg;
   for (int index = 0; index < num_legs; ++index) {
     const RobotLeg &leg = robot.legs[index];
     baseline.push_back(leg.stance_z);

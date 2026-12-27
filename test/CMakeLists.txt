@@ -22,6 +22,7 @@ function(rammp_mobility_test component library)
   target_compile_options(${name} PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-stringop-overflow>)
   # MSVC would have std::getenv be another one of its own.
   target_compile_definitions(${name} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
+  target_compile_definitions(${name} PRIVATE $<$<BOOL:${RAMMP_MOBILITY_FAST_MATH}>:RAMMP_TEST_FAST_MATH>)
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 600)
 endfunction()

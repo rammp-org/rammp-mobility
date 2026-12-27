@@ -65,6 +65,8 @@ struct Toy {
   std::function<void(std::vector<LegReach> &, std::vector<ClearancePoint> &)> spoil;
   std::vector<LegReach> given_legs;
   std::vector<ClearancePoint> given_points;
+  /** Spoils anything else the law is given. */
+  std::function<void(Inputs &)> spoil_inputs;
 
   Tuning tuning;
   LawState state;
@@ -130,6 +132,9 @@ struct Toy {
     in.attitude_deg = number ? attitude() + reading_offset_deg
                              : Vec2(std::numeric_limits<Real>::quiet_NaN(), 0.0);
     in.attitude_valid = readable;
+    if (spoil_inputs) {
+      spoil_inputs(in);
+    }
     const Outputs out = Law::step(in, dt, tuning, state);
     if (out.action == Action::FOLD) {
       for (int index = 0; index < count(legs); ++index) {
@@ -985,11 +990,12 @@ TEST_CASE("Level.Law.SeatTrimThroughTheLaw") {
     out = toy.step(kFrame);
     expect_action("attitude back", out, Action::COLD_RESUME);
     check("Read again: the base is wanted where it is",
-          length(out.wanted_deg - toy.attitude()) <= 1.0e-9);
-    check("... the seat's trim as it was held", abs(out.seat_trim_deg - held_deg) <= 1.0e-9 &&
-                                                    abs(out.seat_share_deg - held_deg) <= 1.0e-9);
+          length(out.wanted_deg - toy.attitude()) <= slack(1.0e-9));
+    check("... the seat's trim as it was held",
+          abs(out.seat_trim_deg - held_deg) <= 1.0e-9 &&
+              abs(out.seat_share_deg - held_deg) <= slack(1.0e-9));
     check("... and the rider wanted where they are, trim and all",
-          abs(out.rider_wanted_deg.x() - (toy.attitude().x() + held_deg)) <= 1.0e-9);
+          abs(out.rider_wanted_deg.x() - (toy.attitude().x() + held_deg)) <= slack(1.0e-9));
 
     // Levelled: the legs have taken the pitch out, so the cover has gone.
     out = toy.run(10.0);
@@ -2968,6 +2974,94 @@ TEST_CASE("Level.Law.AnAttitudeNeverGivenIsNotLevel") {
     if (!check("it waits, and moves no leg",
                out.status == Status::WAITING && max_size(out.dz) == 0.0)) {
       return;
+    }
+  }
+}
+
+// Catches: a number that is none, from any sensor, that comes out again as a leg's height, the
+// seat's or the drive's, or that stays in a filter: once it is gone the robot must level as before.
+// (What Unreal is compiled with, fast math, takes it that there are no such numbers: the law may
+// not lean on how they compare.)
+TEST_CASE("Level.Law.ABadNumberFromAnywhereNeverComesOut") {
+  using Spoil = void (*)(Inputs &, Real);
+  struct Field {
+    const char *name;
+    Spoil spoil;
+  };
+  static Real bad_values[6] = {};
+  const Field fields[] = {
+      {"pitch", [](Inputs &in, Real bad) { in.attitude_deg[0] = bad; }},
+      {"roll", [](Inputs &in, Real bad) { in.attitude_deg[1] = bad; }},
+      {"speed", [](Inputs &in, Real bad) { in.speed_cm_s = bad; }},
+      {"asked speed", [](Inputs &in, Real bad) { in.asked_speed_cm_s = bad; }},
+      {"yaw rate", [](Inputs &in, Real bad) { in.yaw_rate_deg_per_sec = bad; }},
+      {"forward speed", [](Inputs &in, Real bad) { in.forward_cm_s = bad; }},
+      {"the seat's preference", [](Inputs &in, Real bad) { in.seat_preference_deg = bad; }},
+      {"the seat's lowest", [](Inputs &in, Real bad) { in.seat_trim_low_deg = bad; }},
+      {"the seat's highest", [](Inputs &in, Real bad) { in.seat_trim_high_deg = bad; }},
+      {"the trim on the seat", [](Inputs &in, Real bad) { in.seat_trim_on_deg = bad; }},
+      {"the weight's place",
+       [](Inputs &in, Real bad) {
+         in.stance_centre = true;
+         in.stance_centre_xy = Vec2(bad, 0.0);
+       }},
+      {"a pair's half track",
+       [](Inputs &in, Real bad) {
+         std::fill(std::begin(bad_values), std::end(bad_values), bad);
+         in.stance_centre = true;
+         in.stance_pair_half_track_cm = bad_values;
+       }},
+  };
+  const Real nan = std::numeric_limits<Real>::quiet_NaN();
+  const Real infinite = std::numeric_limits<Real>::infinity();
+  for (const Field &field : fields) {
+    for (const Real bad : {nan, infinite, -infinite}) {
+      for (const int steps : {1, 40}) {
+        const std::string which = text("%s %f for %d steps", field.name, bad, steps);
+        Toy toy(12.0);
+        toy.ground_deg = Vec2(4.0, 3.0);
+        const auto give = [](Inputs &in) {
+          in.speed_cm_s = 40.0;
+          in.asked_speed_cm_s = 40.0;
+          in.stick = true;
+          in.forward_cm_s = 40.0;
+          in.forward_known = true;
+          in.seat = true;
+          in.seat_preference_deg = 0.5;
+          in.seat_trim_low_deg = -5.0;
+          in.seat_trim_high_deg = 5.0;
+          in.stance_centre = false;
+          in.stance_centre_xy = Vec2{};
+          in.stance_pair_half_track_cm = {};
+        };
+        give(toy.in);
+        toy.run(4.0);
+        bool finite = true;
+        Real most_step = 0.0;
+        LegValues before = toy.offset;
+        for (int index = 0; index < 240 && finite; ++index) {
+          give(toy.in);
+          if (index < steps) {
+            toy.spoil_inputs = [&field, bad](Inputs &in) { field.spoil(in, bad); };
+          } else {
+            toy.spoil_inputs = {};
+          }
+          const Outputs out = toy.step(kFrame);
+          finite = is_finite(max_size(out.dz)) && is_finite(out.speed_scale) &&
+                   is_finite(out.seat_trim_deg) && is_finite(out.applied_deg) &&
+                   is_finite(out.wanted_deg) && is_finite(out.ground_deg) &&
+                   is_finite(out.ride_cm) && out.speed_scale >= 0.0 && out.speed_scale <= 1.0;
+          for (const Real dz : out.dz) {
+            finite = finite && is_finite(dz);
+          }
+          most_step = max(most_step, max_difference(out.dz, before));
+          before = out.dz;
+        }
+        check(which + ": every number that comes out is one", finite);
+        check(which + text(": no leg jumps (%.3f cm in a step)", most_step), most_step <= 0.25);
+        check(which + text(": level again after (%.2f deg)", inclination(toy.attitude())),
+              inclination(toy.attitude()) <= 0.6);
+      }
     }
   }
 }

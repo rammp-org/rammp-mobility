@@ -176,7 +176,7 @@ struct Problem {
   Real min_lifted_clearance_cm = 0.0;
   /** Per point: the most its ground may rise (cm, 0 or more). Empty
    *  with no support leg: there is then no ground to keep clear of. */
-  LegValues point_cap;
+  FixedVector<Real, kMaxPoints> point_cap;
 };
 
 /** The ride shifts r one share of the plane allows, [Lo, Hi], and

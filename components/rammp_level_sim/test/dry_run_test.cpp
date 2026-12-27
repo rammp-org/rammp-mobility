@@ -479,6 +479,34 @@ TEST_CASE("Level.DryRun.Rest.ThreePointStance") {
         pose.gap_cm[3] > 2.6 && pose.gap_cm[3] < 3.1);
 }
 
+// Catches: a wheel left out for want of room: a robot whose every leg is a pair has twice as many
+// wheels as legs, and one with more legs than the law takes must not be run on some of them.
+TEST_CASE("Level.DryRun.AsManyWheelsAsThereIsRoomFor") {
+  const Ground slope = plane(4.0, 0.0);
+  for (const int legs : {5, kMaxLegs, kMaxLegs + 1}) {
+    Robot robot;
+    for (int index = 0; index < legs; ++index) {
+      RobotLeg &leg = robot.legs.emplace_back();
+      leg.xy = Vec2d(50.0 - 100.0 * index / (legs - 1), 0.0);
+      leg.pair_half_track_cm = 25.0;
+      leg.roll = false;
+    }
+    Options options;
+    options.speed_cm_s = 0.0;
+    options.max_seconds = 8.0;
+    const Result result = sim::run(robot, slope, options);
+    const std::string which = text("%d legs, each a pair", legs);
+    if (legs > kMaxLegs) {
+      check(which + ": not run", result.seconds == 0.0 && !result.completed);
+    } else {
+      check(which + text(": a stable rest throughout (%d poses were not)", result.unstable_frames),
+            result.unstable_frames == 0);
+      check(which + text(": levelled (%.2f deg off)", result.final_tilt_deg),
+            result.final_tilt_deg <= 0.3);
+    }
+  }
+}
+
 // Catches: a law that moves legs with nothing to level (hunting on flat
 // ground), and a dry run that does not give the same answer twice.
 TEST_CASE("Level.DryRun.FlatStaysStillAndRepeats") {
