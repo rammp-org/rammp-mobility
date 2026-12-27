@@ -22,6 +22,9 @@ jobs:
           - { name: Linux Clang, os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=clang++ }
           - { name: "Linux Arm GCC", os: ubuntu-24.04-arm, args: -DCMAKE_CXX_COMPILER=g++ }
           - { name: Windows MSVC, os: windows-2022, args: "" }
+          # As Unreal compiles it.
+          - { name: "Windows MSVC, fast math", os: windows-2022, args: -DRAMMP_MOBILITY_FAST_MATH=ON }
+          - { name: "Linux Clang, fast math", os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=clang++ -DRAMMP_MOBILITY_FAST_MATH=ON }
     steps:
       - uses: actions/checkout@v4
       - name: Configure (espp's headers and doctest are fetched)

@@ -1753,16 +1753,17 @@ TEST_CASE("Level.Loop.MotionSenseIsOnTheReadingsOwnTime") {
 
   MotionSense motion;
   const Vec2 east(1.0, 0.0);
-  check_equal("the first reading takes no time", motion.tick(Vec3(0.0, 0.0, 0.0), east, 10.0), 0.0);
+  check_equal("the first reading takes no time", motion.tick(Vec3d(0.0, 0.0, 0.0), east, 10.0),
+              0.0);
   check_equal("... and gives no speed", motion.get_speed_cm_s(), 0.0);
   check("... but is a reading", motion.has_reading());
 
   // 50 cm/s, read at uneven moments: the speed is the same at every one.
-  Real at = 10.0;
-  const Real gaps[5] = {0.02, 0.07, 0.033, 0.014, 0.052};
-  for (const Real gap : gaps) {
+  double at = 10.0;
+  const double gaps[5] = {0.02, 0.07, 0.033, 0.014, 0.052};
+  for (const double gap : gaps) {
     at += gap;
-    const Real since = motion.tick(Vec3(50.0 * (at - 10.0), 0.0, 0.0), east, at);
+    const Real since = motion.tick(Vec3d(50.0 * (at - 10.0), 0.0, 0.0), east, at);
     check_equal("the time since the last reading is the readings' own", since, gap, 1.0e-12);
     check_equal("a steady pace reads steady, however unevenly it is read", motion.get_speed_cm_s(),
                 50.0, 1.0e-6);
@@ -1771,33 +1772,64 @@ TEST_CASE("Level.Loop.MotionSenseIsOnTheReadingsOwnTime") {
 
   // The same reading again: nothing new, and not a stop.
   check_equal("a reading given twice takes no time",
-              motion.tick(Vec3(50.0 * (at - 10.0), 0.0, 0.0), east, at), 0.0);
+              motion.tick(Vec3d(50.0 * (at - 10.0), 0.0, 0.0), east, at), 0.0);
   check_equal("... and changes no speed", motion.get_speed_cm_s(), 50.0, 1.0e-6);
   check_equal("... nor moved anything", motion.moved_cm(), 0.0);
 
   // A turn of 9 deg in 0.1 s, going nowhere.
-  const Real was = motion.get_sample_seconds();
-  motion.tick(Vec3(50.0 * (at - 10.0), 0.0, 0.0), Vec2(cos(deg_to_rad(9.0)), sin(deg_to_rad(9.0))),
+  const double was = motion.get_sample_seconds();
+  motion.tick(Vec3d(50.0 * (at - 10.0), 0.0, 0.0), Vec2(cos(deg_to_rad(9.0)), sin(deg_to_rad(9.0))),
               was + 0.1);
   check_equal("a turn on the spot: no speed", motion.get_speed_cm_s(), 0.0, 1.0e-9);
   check_equal("... 90 deg/s", motion.get_yaw_rate_deg_per_sec(), 90.0, 1.0e-6);
-  motion.tick(Vec3(50.0 * (at - 10.0), 0.0, 0.0), Vec2{}, was + 0.2);
+  motion.tick(Vec3d(50.0 * (at - 10.0), 0.0, 0.0), Vec2{}, was + 0.2);
   check_equal("a heading that is not known: no turning rate", motion.get_yaw_rate_deg_per_sec(),
               0.0);
 
   // A reading that is not a number is no reading.
   check_equal("a time that is not a number takes none",
-              motion.tick(Vec3(1.0e6, 0.0, 0.0), east, NAN), 0.0);
+              motion.tick(Vec3d(1.0e6, 0.0, 0.0), east, NAN), 0.0);
   check_equal("... and is not kept", motion.get_sample_seconds(), was + 0.2, 1.0e-12);
 
   // Time ran backwards (a simulation reset): begun again, no speed made of it.
   check_equal("a reading from before the last takes no time",
-              motion.tick(Vec3(0.0, 0.0, 0.0), east, 1.0), 0.0);
+              motion.tick(Vec3d(0.0, 0.0, 0.0), east, 1.0), 0.0);
   check("... says the clock ran backwards", motion.ran_backwards());
   check_equal("... and gives no speed", motion.get_speed_cm_s(), 0.0);
-  motion.tick(Vec3(3.0, 0.0, 0.0), east, 1.1);
+  motion.tick(Vec3d(3.0, 0.0, 0.0), east, 1.1);
   check_not("... once", motion.ran_backwards());
   check_equal("... and goes on from there", motion.get_speed_cm_s(), 30.0, 1.0e-6);
+}
+
+// Catches: the clock or the place kept as a float: after some hours a frame is only a few of the
+// clock's last digits long, every speed jumps from one reading to the next, and the ground gate
+// takes the jumps for a base being braked and stops following the ground.
+TEST_CASE("Level.Loop.MotionSenseIsAsGoodAfterADay") {
+  using namespace rammp::level;
+
+  for (const double start : {0.0, 86400.0, 30.0 * 86400.0}) {
+    for (const double frame : {1.0 / 1000.0, 1.0 / 60.0}) {
+      MotionSense motion;
+      const Vec2 way(Real(0.6), Real(0.8));
+      double off_speed = 0.0, off_time = 0.0, off_forward = 0.0;
+      for (int index = 0; index < 500; ++index) {
+        const double at = start + index * frame;
+        const double gone = 100.0 * at;
+        const Real since = motion.tick(Vec3d(0.6 * gone, 0.8 * gone, 0.0), way, at);
+        if (index > 0) {
+          off_speed = max(off_speed, abs(motion.get_speed_cm_s() - 100.0));
+          off_forward = max(off_forward, abs(motion.get_forward_cm_s() - 100.0));
+          off_time = max(off_time, abs(since - frame) / frame);
+        }
+      }
+      const std::string when = text("%.0f h in, %.0f a second", start / 3600.0, 1.0 / frame);
+      check(text("%s: 100 cm/s reads as that (off by %.4f)", when, off_speed), off_speed <= 0.01);
+      check(text("%s: ... along the heading too (off by %.4f)", when, off_forward),
+            off_forward <= 0.01);
+      check(text("%s: ... and the time between two readings (off by %.6f of it)", when, off_time),
+            off_time <= 1.0e-4);
+    }
+  }
 }
 
 // Catches: a cap that stops the robot. The drive it asks is a speed loop: asked for much less than

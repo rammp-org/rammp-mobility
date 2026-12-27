@@ -1,15 +1,20 @@
 # How this project's own sources are compiled.
 function(rammp_mobility_options target)
+  # Also for what goes into a shared library (a Python module, a simulator's plugin).
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
   if(MSVC)
     # C4127: a constant condition (kSinglePrecision). C4244, C4305: with float, a constant such as
     # 0.1 is made one.
-    target_compile_options(${target} PRIVATE /W4 /wd4127 /fp:precise
+    target_compile_options(${target} PRIVATE /W4 /wd4127
+                           $<IF:$<BOOL:${RAMMP_MOBILITY_FAST_MATH}>,/fp:fast,/fp:precise>
                            $<$<BOOL:${RAMMP_MOBILITY_FLOAT}>:/wd4244> $<$<BOOL:${RAMMP_MOBILITY_FLOAT}>:/wd4305>
                            $<$<BOOL:${RAMMP_MOBILITY_WERROR}>:/WX>)
   else()
     # -ffp-contract=off: no fused multiply-adds, so that an Arm and an x86 give the same answers to
     # the last bit.
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wshadow -ffp-contract=off
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wshadow
+                           $<IF:$<BOOL:${RAMMP_MOBILITY_FAST_MATH}>,-ffast-math,-ffp-contract=off>
+                           $<$<BOOL:${RAMMP_MOBILITY_FAST_MATH}>:-Wno-nan-infinity-disabled>
                            $<$<BOOL:${RAMMP_MOBILITY_WERROR}>:-Werror>)
   endif()
 endfunction()

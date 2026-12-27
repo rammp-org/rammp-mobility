@@ -8,10 +8,14 @@
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build && ctest --test-dir build --output-on-failure
 cmake_minimum_required(VERSION 3.24)
+if(TARGET rammp::level)
+  return() # another part of the program has brought it already
+endif()
 project(rammp_mobility VERSION 0.1.0 LANGUAGES CXX)
 
 option(RAMMP_MOBILITY_BUILD_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(RAMMP_MOBILITY_FLOAT "Compute in float, as on a microcontroller, instead of double" OFF)
+option(RAMMP_MOBILITY_FAST_MATH "Compile with fast math, as game engines do (Unreal): for the tests" OFF)
 option(RAMMP_MOBILITY_WERROR "Treat warnings as errors" OFF)
 
 set(CMAKE_CXX_STANDARD 20)

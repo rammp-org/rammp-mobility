@@ -743,23 +743,23 @@ TEST_CASE("Level.Clear.MotionSenseSaysWhichWayTheChassisIsGoing") {
   using namespace rammp::level;
 
   MotionSense motion;
-  motion.tick(Vec3(0.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.0);
+  motion.tick(Vec3d(0.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.0);
   check_not("One reading: no way known yet", motion.has_forward());
-  motion.tick(Vec3(3.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.1);
+  motion.tick(Vec3d(3.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.1);
   check("Going forward: known", motion.has_forward());
   check_equal("Going forward: +30 cm/s", motion.get_forward_cm_s(), 30.0, 1.0e-9);
-  motion.tick(Vec3(1.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.2);
+  motion.tick(Vec3d(1.0, 0.0, 5.0), Vec2(1.0, 0.0), 0.2);
   check_equal("Backing: -20 cm/s", motion.get_forward_cm_s(), -20.0, 1.0e-9);
   check_equal("... with the speed still 20", motion.get_speed_cm_s(), 20.0, 1.0e-9);
   // Heading +Y, moving +Y: forward; moving -X: sideways, no forward speed.
-  motion.tick(Vec3(1.0, 4.0, 5.0), Vec2(0.0, 1.0), 0.3);
-  motion.tick(Vec3(1.0, 8.0, 5.0), Vec2(0.0, 1.0), 0.4);
+  motion.tick(Vec3d(1.0, 4.0, 5.0), Vec2(0.0, 1.0), 0.3);
+  motion.tick(Vec3d(1.0, 8.0, 5.0), Vec2(0.0, 1.0), 0.4);
   check_equal("Along its own heading, wherever that points", motion.get_forward_cm_s(), 40.0,
               1.0e-9);
-  motion.tick(Vec3(-2.0, 8.0, 5.0), Vec2(0.0, 1.0), 0.5);
+  motion.tick(Vec3d(-2.0, 8.0, 5.0), Vec2(0.0, 1.0), 0.5);
   check_equal("Carried sideways: no forward speed", motion.get_forward_cm_s(), 0.0, 1.0e-9);
   check_equal("... though it moves", motion.get_speed_cm_s(), 30.0, 1.0e-9);
-  motion.tick(Vec3(-2.0, 12.0, 5.0), Vec2{}, 0.6);
+  motion.tick(Vec3d(-2.0, 12.0, 5.0), Vec2{}, 0.6);
   check("No heading: the way is not known",
         !motion.has_forward() && motion.get_forward_cm_s() == 0.0);
 }
@@ -914,7 +914,7 @@ TEST_CASE("Level.Clear.ARideHeightInUseDoesNotHoldTheIntegral") {
   check(text("As it was: the base rests off level, outside the loop's dead "
              "band (%.2f deg)",
              off_deg[0]),
-        off_deg[0] >= 0.2);
+        off_deg[0] >= (kSinglePrecision ? 0.2 : 0.3));
   check(text("As it was: ... the legs said to be outrun while they all but "
              "stand still (%d frames of 32)",
              held[0]),

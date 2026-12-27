@@ -480,6 +480,43 @@ TEST_CASE("Level.Law.TerrainUsesMeasuredJoints") {
   check("... by commanding more than the ground's 5 deg", out.applied_deg.x() > 5.5);
 }
 
+// Catches: a ninth leg, or a ninth point, for which there is no room: left out, and the robot
+// levelled on the others; or read past the end of what is kept.
+TEST_CASE("Level.Law.MoreLegsThanThereIsRoomForAreNotLevelled") {
+  const auto grow = [](int legs, int points) {
+    return [legs, points](std::vector<LegReach> &given, std::vector<ClearancePoint> &under) {
+      given.resize(static_cast<std::size_t>(legs), given.front());
+      under.resize(static_cast<std::size_t>(points));
+    };
+  };
+  struct Trial {
+    int legs, points;
+    bool levels;
+  };
+  for (const Trial &trial : {Trial{kMaxLegs, kMaxPoints, true}, Trial{kMaxLegs + 1, 0, false},
+                             Trial{40, 0, false}, Trial{6, kMaxPoints + 1, false}}) {
+    const std::string which = text("%d legs, %d points", trial.legs, trial.points);
+    Toy toy(12.0);
+    toy.ground_deg = Vec2(3.0, 1.0);
+    toy.spoil = grow(trial.legs, trial.points);
+    Outputs out;
+    for (int frame = 0; frame < 120; ++frame) {
+      out = toy.step(kFrame);
+      check(text("%s: no more offsets than there is room for", which), count(out.dz) <= kMaxLegs);
+    }
+    check(text("%s: levelled, or off and claiming nothing", which),
+          trial.levels ? out.state == State::ACTIVE
+                       : out.state == State::OFF && !out.claim && !out.write && out.dz.empty());
+  }
+  // One that is levelling and is then given more: everything let go at once, not held on some.
+  Toy toy(12.0);
+  toy.ground_deg = Vec2(3.0, 1.0);
+  toy.run(3.0);
+  toy.spoil = grow(kMaxLegs + 1, 0);
+  const Outputs out = toy.step(kFrame);
+  check("grown while levelling: cleared", out.action == Action::CLEAR && out.state == State::OFF);
+}
+
 // Catches: levelling on against a missing or not-a-number attitude, offsets
 // dropped or moved while it is missing, the loss never reported, and a
 // recovery that steps.
@@ -2815,6 +2852,7 @@ TEST_CASE("Level.Law.AxisLimitCountedFromAStanceThatLeans") {
       in.enable = true;
       const Vec2 made = measured_correction(legs);
       in.attitude_deg = Vec2(lean_deg + rise_deg, 0.0) - made;
+      in.attitude_valid = true;
       out = Law::step(in, frame, tuning, state);
       for (int leg = 0; leg < count(legs) && leg < count(out.dz); ++leg) {
         legs[leg].measured_z = legs[leg].base_z + out.dz[leg];
@@ -2842,6 +2880,94 @@ TEST_CASE("Level.Law.AxisLimitCountedFromAStanceThatLeans") {
             abs(off_deg - (rise_deg - 3.0)) <= 0.3);
       check("... said as being at reach, on the axis' limit",
             out.status == Status::AT_REACH && out.reach_limit == ReachLimit::AXIS_LIMIT);
+    }
+  }
+}
+
+// Catches: what the joints sag by taken for clearance gained: the chassis hangs lower by it, and
+// the underside would be let down that much too far.
+TEST_CASE("Level.Law.SagIsTakenOffTheUndersidesRoom") {
+  Real applied[3] = {};
+  for (int trial = 0; trial < 3; ++trial) {
+    Toy toy(12.0);
+    toy.ground_deg = Vec2(4.0, 0.0);
+    // 1.5 cm of room under the nose: the plane takes 2.1 there.
+    ClearancePoint &point = toy.points.emplace_back();
+    point.xy = Vec2(30.0, 0.0);
+    point.underside_z = -20.0;
+    point.min_cm = 17.5;
+    const Real sag_cm = Real(0.5) * Real(trial);
+    toy.spoil = [sag_cm](std::vector<LegReach> &legs, std::vector<ClearancePoint> &) {
+      for (LegReach &leg : legs) {
+        leg.measured_z += sag_cm;
+      }
+    };
+    const Outputs out = toy.run(8.0);
+    applied[trial] = out.applied_deg.x();
+    check(text("%.1f cm of sag: the underside is what limits it", sag_cm),
+          out.reach_limit == ReachLimit::UNDERSIDE);
+  }
+  check(text("no sag: up to the room there is (%.2f deg)", applied[0]),
+        applied[0] > 2.5 && applied[0] < 3.2);
+  for (int trial = 1; trial < 3; ++trial) {
+    check(text("half a centimetre more of sag, a degree less (%.2f deg, from %.2f)", applied[trial],
+               applied[trial - 1]),
+          abs(applied[trial - 1] - applied[trial] - rad_to_deg(Real(0.5 / 30.0))) <= 0.1);
+  }
+}
+
+// Catches: the speed scale kept through a take-over: whoever takes the legs sets its own pace, and
+// a hand-back a moment later would ask a drive at full speed for a part of it in one go.
+TEST_CASE("Level.Law.ATakeOverLetsTheDriveGo") {
+  Toy toy(12.0);
+  toy.in.speed_cm_s = 80.0;
+  toy.in.stick = true;
+  toy.run(2.0);
+  toy.ground_deg = Vec2(9.0, 0.0);
+  Real least = 1.0;
+  Outputs out;
+  for (int frame = 0; frame < 60 && least > 0.7; ++frame) {
+    out = toy.step(kFrame);
+    least = out.speed_scale;
+  }
+  check(text("(the drive is asked to slow down: %.2f)", least), least <= 0.7);
+  toy.in.yield = true;
+  out = toy.step(kFrame);
+  expect_action("the yield", out, Action::FOLD);
+  check_equal("the yield: the drive has all of its speed at once", out.speed_scale, Real(1));
+  check_equal("... and so it stays", toy.run(0.5).speed_scale, Real(1));
+}
+
+// Catches: an attitude that stays away said to be lost later than the tuning has it, or at once.
+TEST_CASE("Level.Law.AnAttitudeThatStaysAwayIsSaidInTime") {
+  for (const Real after : {0.2, 0.5, 1.5}) {
+    Toy toy(12.0);
+    toy.tuning.measurement_loss_seconds = after;
+    toy.ground_deg = Vec2(3.0, 0.0);
+    toy.run(3.0);
+    toy.readable = false;
+    int frames = 0;
+    while (frames < 1000 && toy.step(kFrame).status != Status::ATTITUDE_LOST) {
+      ++frames;
+    }
+    check(text("asked to be said after %.1f s: said after %.2f", after, frames * kFrame),
+          abs(frames * kFrame - after) <= 2.0 * kFrame);
+  }
+}
+
+// Catches: an attitude nobody has given taken for level: a robot whose sensor was never connected
+// would be told that it stands level, whatever it stands on.
+TEST_CASE("Level.Law.AnAttitudeNeverGivenIsNotLevel") {
+  const Toy toy(12.0);
+  Inputs in;
+  in.legs = toy.legs;
+  in.enable = true;
+  LawState state;
+  for (int frame = 0; frame < 300; ++frame) {
+    const Outputs out = Law::step(in, kFrame, toy.tuning, state);
+    if (!check("it waits, and moves no leg",
+               out.status == Status::WAITING && max_size(out.dz) == 0.0)) {
+      return;
     }
   }
 }

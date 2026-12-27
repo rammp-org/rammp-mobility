@@ -833,7 +833,7 @@ Result run(const Robot &robot, GroundRef ground, const Options &options) {
             max(last_clock_at,
                 time - frame_seconds * max(0.0, unlocked.clock_lag_frames) * uneven.next());
         seen_deg = seen.attitude_deg;
-        law_dt = motion.tick(Vec3(seen.origin.x(), seen.origin.y(), 0.0), cast<Real>(heading),
+        law_dt = motion.tick(Vec3d(seen.origin.x(), seen.origin.y(), 0.0), cast<Real>(heading),
                              unlocked.on_tick_clock ? last_clock_at : seen.seconds);
         speed_seen = motion.get_speed_cm_s();
       }

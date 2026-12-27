@@ -1,5 +1,5 @@
-// The levelling law on a microcontroller: a robot with six legs stands on ground that tilts, the
-// law levels it, and what a step costs is printed.
+// The levelling law on a microcontroller: a robot with six legs drives at a steady pace over ground
+// that tilts one way and the other, the law keeps it level, and what a step costs is printed.
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -53,6 +53,9 @@ extern "C" void app_main(void) {
     in.attitude_deg = ground - Vec2(std::atan(pitch_moment / xx) * kDegPerRad,
                                     std::atan(roll_moment / yy) * kDegPerRad);
     in.attitude_valid = true;
+    // (Without its speed the tilting ground would be taken for a robot being tipped.)
+    in.speed_cm_s = 60;
+    in.stick = true;
     in.enable = true;
 
     const int64_t start = esp_timer_get_time();
@@ -68,7 +71,9 @@ extern "C" void app_main(void) {
     }
 
     if (steps == 100) {
-      std::printf("ground %5.2f %5.2f deg, robot %5.2f %5.2f deg | a step: %lld us, at most %lld\n",
+      std::printf("%s: ground %5.2f %5.2f deg, robot %5.2f %5.2f deg | a step: %lld us, at most "
+                  "%lld\n",
+                  out.status == level::Status::DIVERGED ? "FAULT" : "levelling",
                   static_cast<double>(ground.x()), static_cast<double>(ground.y()),
                   static_cast<double>(in.attitude_deg.x()),
                   static_cast<double>(in.attitude_deg.y()), static_cast<long long>(spent / steps),

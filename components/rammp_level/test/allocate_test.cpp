@@ -266,13 +266,10 @@ TEST_CASE("Level.Allocate.ShiftsHeightForReach") {
     // Nothing wanted any more: the shift goes home at the slew rate, not
     // at once and not never.
     const Allocation a = allocate_for(legs, Vec2{}, tuning, 1.4, 0.5);
-    check_near(": all of nothing fits", a.fraction, 1.0, kTight);
-    return;
-    check_near(": one slew step back", a.height_cm, 0.9, kTight);
-    return;
-    if (check_equal(": an offset per leg", count(a.dz), 6)) {
+    check_near("return: all of nothing fits", a.fraction, 1.0, kTight);
+    check_near("return: one slew step back", a.height_cm, 0.9, kTight);
+    if (check_equal("return: an offset per leg", count(a.dz), 6)) {
       check_near("return: every leg still extended by the shift", a.dz[3], -0.9, kTight);
-      return;
     }
   }
   {
@@ -1370,4 +1367,52 @@ TEST_CASE("Level.FitPlane.AdoptionAgainstAStance") {
   check_not("a stance of another length: no plan",
             rammp::level::plan_adoption(pose, std::vector<Real>(stance_z, stance_z + 5),
                                         std::span<const ClearancePoint>(), tuning, none));
+}
+
+// Catches: how much of a plane fits judged without the leave to sink (the legs' share said too
+// small where legs near the bottom of their travel only need the chassis lower), or allocate and
+// allocate_reach judging it differently.
+TEST_CASE("Level.Allocate.ReachCountsTheLeaveToSink") {
+  std::vector<LegReach> low = six_wheels();
+  for (LegReach &leg : low) {
+    leg.min_z = -21.5;
+  }
+  Tuning sink;
+  sink.ride_height_down_cm = 3.0;
+  stand(low, sink);
+  const Vec2 wanted(3.0, 0.0);
+  check("with none, the rears are at the bottom of their travel",
+        allocate_reach(low, {}, wanted, Tuning(), 0.0).share < 0.9);
+  check_equal("with leave to sink, all of it fits",
+              allocate_reach(low, {}, wanted, sink, 0.0).share, Real(1), 1.0e-9);
+  check_equal("... as allocate has it", allocate(low, {}, wanted, sink, 0.0, 10.0).fraction,
+              Real(1), 1.0e-9);
+}
+
+// Catches: a pair of wheels taken to stand on the wheel the ground is further from, or at its
+// middle: the pair would read as carried where it stands, or as standing where one of its wheels is
+// already in the ground.
+TEST_CASE("Level.Allocate.APairMeetsTheGroundAtTheNearerWheel") {
+  // Two wheels lifted alone, the right one 2 cm higher on the chassis; a pair behind that stands
+  // and one ahead that is carried, their wheels 20 cm either side.
+  std::vector<LegReach> legs = {make_leg(5.0, -28.0), make_leg(5.0, 28.0),
+                                make_leg(-40.0, 0.0, false), make_leg(45.0, 0.0, false)};
+  legs[1].base_z += 2.0;
+  legs[3].base_z += 6.0;
+  const Real half_tracks[4] = {0.0, 0.0, 20.0, 20.0};
+  if (!check("the ground is found", stance_ground(legs, half_tracks, Vec2(-10.0, 0.0)))) {
+    return;
+  }
+  const auto bottom = [&legs](int leg) { return legs[leg].base_z - legs[leg].radius_cm; };
+  for (int leg = 0; leg < 3; ++leg) {
+    check_equal(text("leg %d stands: the ground is at its wheel", leg), legs[leg].stance_ground_z,
+                bottom(leg), 1.0e-9);
+  }
+  // The plane through those three, the pair's by the wheel on the right, where the ground is high:
+  // under the pair ahead it is highest at the wheel on that side too.
+  const Real across = 2.0 / 56.0;
+  const Real middle = 0.5 * (bottom(0) + bottom(1));
+  const Real along = (middle - (bottom(2) - 20.0 * across)) / 45.0;
+  check_equal("the pair ahead: the ground under its nearer wheel", legs[3].stance_ground_z,
+              middle + 40.0 * along + 20.0 * across, 1.0e-6);
 }
