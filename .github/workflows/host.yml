@@ -1,0 +1,46 @@
+name: Host build and tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux GCC, os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=g++ }
+          - { name: "Linux GCC, float", os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=g++ -DRAMMP_MOBILITY_FLOAT=ON }
+          - { name: Linux Clang, os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=clang++ }
+          - { name: "Linux Arm GCC", os: ubuntu-24.04-arm, args: -DCMAKE_CXX_COMPILER=g++ }
+          - { name: Windows MSVC, os: windows-2022, args: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (espp's headers and doctest are fetched)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAMMP_MOBILITY_WERROR=ON ${{ matrix.args }}
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    name: Address and undefined behaviour sanitizers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

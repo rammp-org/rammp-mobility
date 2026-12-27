@@ -1,0 +1,17 @@
+# rammp_math: the number type, vectors (espp's) and the few helpers the control laws share.
+if(ESP_PLATFORM)
+  idf_component_register(INCLUDE_DIRS "include" REQUIRES math)
+  if(CONFIG_RAMMP_REAL_FLOAT)
+    target_compile_definitions(${COMPONENT_LIB} INTERFACE RAMMP_REAL_FLOAT)
+  endif()
+  return()
+endif()
+
+add_library(rammp_math INTERFACE)
+add_library(rammp::math ALIAS rammp_math)
+target_include_directories(rammp_math INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(rammp_math INTERFACE rammp::espp_math)
+target_compile_features(rammp_math INTERFACE cxx_std_20)
+if(RAMMP_MOBILITY_FLOAT)
+  target_compile_definitions(rammp_math INTERFACE RAMMP_REAL_FLOAT)
+endif()

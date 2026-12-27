@@ -1,0 +1,12 @@
+menu "rammp-mobility"
+
+    config RAMMP_REAL_FLOAT
+        bool "Control laws compute in float"
+        default y
+        help
+            The control laws of rammp-mobility compute in float, which the
+            floating point unit of an ESP32-S3 or ESP32-P4 does itself. Without
+            this they compute in double, as on a PC, which these chips do in
+            software, many times slower.
+
+endmenu
