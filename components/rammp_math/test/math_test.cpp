@@ -15,6 +15,12 @@ TEST_CASE("Math.WhatIsNotANumber") {
   check_equal("min: the limit", min(nan, Real(2)), Real(2));
   check("max: the second is none", !is_finite(max(Real(2), nan)));
   check_equal("clamp: the upper bound", clamp(nan, Real(-1), Real(3)), Real(3));
+  const Real infinite = std::numeric_limits<Real>::infinity();
+  check("not a number, nor infinite",
+        !is_finite(nan) && !is_finite(infinite) && !is_finite(-infinite));
+  check("the largest and the least are finite",
+        is_finite(std::numeric_limits<Real>::max()) &&
+            is_finite(-std::numeric_limits<Real>::denorm_min()));
   check("a vector with one is not finite", !is_finite(Vec2(1, nan)));
   check("a vector without is", is_finite(Vec3(1, 2, 3)));
 }

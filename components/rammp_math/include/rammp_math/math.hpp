@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 #include <numbers>
@@ -85,7 +87,19 @@ template <std::floating_point T> T round(T x) { return floor(x + T(0.5)); }
 template <std::floating_point T> int round_to_int(T x) { return static_cast<int>(round(x)); }
 template <std::floating_point T> int ceil_to_int(T x) { return static_cast<int>(ceil(x)); }
 
-template <std::floating_point T> bool is_finite(T x) { return std::isfinite(x); }
+/**
+ * @brief x is a number, and not infinite.
+ * @details By its bits: a compiler told that there are no such values (fast math, as game engines
+ * build with) takes std::isfinite for true, and a dead sensor's reading would pass.
+ */
+template <std::floating_point T> constexpr bool is_finite(T x) {
+  if constexpr (sizeof(T) == sizeof(std::uint32_t)) {
+    return (std::bit_cast<std::uint32_t>(x) & 0x7f800000U) != 0x7f800000U;
+  } else {
+    static_assert(sizeof(T) == sizeof(std::uint64_t));
+    return (std::bit_cast<std::uint64_t>(x) & 0x7ff0000000000000U) != 0x7ff0000000000000U;
+  }
+}
 template <std::floating_point T> bool is_finite(const espp::Vector2d<T> &v) {
   return is_finite(v.x()) && is_finite(v.y());
 }
