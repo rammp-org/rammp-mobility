@@ -1,8 +1,10 @@
 # How this project's own sources are compiled.
 function(rammp_mobility_options target)
   if(MSVC)
-    # C4127: a constant condition (kSinglePrecision).
+    # C4127: a constant condition (kSinglePrecision). C4244, C4305: with float, a constant such as
+    # 0.1 is made one.
     target_compile_options(${target} PRIVATE /W4 /wd4127 /fp:precise
+                           $<$<BOOL:${RAMMP_MOBILITY_FLOAT}>:/wd4244> $<$<BOOL:${RAMMP_MOBILITY_FLOAT}>:/wd4305>
                            $<$<BOOL:${RAMMP_MOBILITY_WERROR}>:/WX>)
   else()
     # -ffp-contract=off: no fused multiply-adds, so that an Arm and an x86 give the same answers to
