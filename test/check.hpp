@@ -11,6 +11,8 @@
 
 #include "rammp_math/math.hpp"
 
+#include "rammp_support/text.hpp"
+
 /**
  * doctest's checks with what is expected said in words, before the value: the
  * tests of the control laws make most of their checks in loops, over many
@@ -21,11 +23,22 @@ namespace rammp::test {
 
 using Where = std::source_location;
 
+/// @brief The test case a check failed in last.
+inline const void *&failed_in() {
+  static const void *test = nullptr;
+  return test;
+}
+/// @brief A check of this test case has failed: what to print more for.
+inline bool failing() {
+  return failed_in() && failed_in() == doctest::getContextOptions()->currentTest;
+}
+
 inline bool report(const std::string &what, bool ok, const Where &at,
                    const std::string &found = {}) {
   if (ok) {
     CHECK_UNARY(ok); // counted
   } else {
+    failed_in() = doctest::getContextOptions()->currentTest;
     ADD_FAIL_CHECK_AT(at.file_name(), static_cast<int>(at.line()), what << found);
   }
   return ok;
@@ -82,19 +95,6 @@ inline void note(const std::string &what) {
   }
 }
 
-inline const char *raw(const std::string &s) { return s.c_str(); }
-template <typename T>
-  requires std::is_arithmetic_v<T> || std::is_pointer_v<T>
-T raw(T value) {
-  return value;
-}
-
-/// @brief A string, printf's way.
-template <typename... Args> std::string text(const char *format, const Args &...args) {
-  const int size = std::snprintf(nullptr, 0, format, raw(args)...);
-  std::string out(static_cast<std::size_t>(size), '\0');
-  std::snprintf(out.data(), out.size() + 1, format, raw(args)...);
-  return out;
-}
+using rammp::text;
 
 } // namespace rammp::test
