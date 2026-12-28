@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
 #include <string_view>
 #include <type_traits>
 
@@ -46,7 +45,7 @@ protected:
   ~AnySetting();
 
   static constexpr std::memory_order kOrder = std::memory_order_relaxed;
-  std::atomic<std::int32_t> int_{0};
+  std::atomic<int> int_{0};
   std::atomic<float> float_{0.0f};
 
 private:
@@ -63,11 +62,11 @@ private:
  *          what must hold still over a computation reads it once at its start.
  */
 template <typename T> class Setting : public AnySetting {
-  static_assert(std::is_same_v<T, std::int32_t> || std::is_same_v<T, float>);
+  static_assert(std::is_same_v<T, int> || std::is_same_v<T, float>);
 
 public:
   Setting(const char *name, T value, const char *help)
-      : AnySetting(name, help, std::is_same_v<T, std::int32_t>, static_cast<double>(value)) {}
+      : AnySetting(name, help, std::is_same_v<T, int>, static_cast<double>(value)) {}
 
   T get() const {
     if constexpr (std::is_same_v<T, float>) {

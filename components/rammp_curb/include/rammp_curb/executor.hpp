@@ -550,7 +550,7 @@ struct ExecLeg {
 
 /**
  * How hard (cm/s^2) a 5-bar's fore/aft command may change its rate for neither hip's command to
- * change its own harder than share of that motor's greatest acceleration (ExecLeg::kHipMaxAccel
+ * change its own harder than share of that motor's greatest acceleration (ExecLeg::hip_max_accel
  * over what a cm of walk turns the hip, hip_turn_per_cm_x). 0: nothing bounds it (no hip with a
  * limit, share 0 or less, or any other leg).
  */

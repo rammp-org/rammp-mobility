@@ -1,7 +1,7 @@
 // A leg's fore/aft command and the two motors that make it. A made-up leg: its wheel's fore/aft and
 // height each a blend of two hip angles (as a 5-bar's are, about one pose), each hip a position
 // motor that follows its own command a command interval behind, within a speed and an acceleration
-// (rammp::motion::follower, stepped at a physics rate). The walk is commanded once a tick as the
+// (rammp::motion::Follower, stepped at a physics rate). The walk is commanded once a tick as the
 // curb executor commands a centre wheel's: a target that stands, walks aft, turns back in one tick
 // and stops in one tick.
 //

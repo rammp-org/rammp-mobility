@@ -33,7 +33,7 @@ AnySetting::~AnySetting() {
 
 void AnySetting::set_number(double value) {
   if (whole_) {
-    int_.store(static_cast<std::int32_t>(value), kOrder);
+    int_.store(static_cast<int>(value), kOrder);
   } else {
     float_.store(static_cast<float>(value), kOrder);
   }

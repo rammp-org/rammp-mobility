@@ -108,7 +108,8 @@ struct FiveBarSpec {
   /**
    * FK picks the endpoint on a fixed side of the knee-A -> knee-B line (the mechanism can't cross
    * that line without the distal links going collinear). By default the endpoint is below the
-   * knees where A is the arm ahead (at the greater x); flip for a mechanism assembled the other way round.
+   * knees where A is the arm ahead (at the greater x); flip for a mechanism assembled the other way
+   * round.
    */
   bool flip_endpoint_side = false;
 

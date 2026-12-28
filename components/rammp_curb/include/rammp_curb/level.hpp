@@ -87,7 +87,7 @@ constexpr float kCrankReadingToleranceRad = 0.02f;
 float deadband(float error, float band);
 
 /**
- * The attitude loop: a std::numbers::pi on the base's attitude error, as a correction
+ * The attitude loop: a PI controller on the base's attitude error, as a correction
  * (deg) the support legs apply as a pure rotation (attitude_offsets).
  * Error is measured less planned (deg; X pitch, positive nose up; Y roll,
  * positive +Y up): a nose-up error gives a positive pitch correction, which
@@ -220,9 +220,9 @@ bool measure_four_bar_crank(const linkage::FourBarSpec &spec, float crank, float
  * A path for the chassis' height through a corridor sampled evenly along its travel: Bands (cm;
  * least, most at each sample), moving no more than rate (cm) from one sample to the next. Forward,
  * then backward interval propagation finds the heights at each sample from which every band before
- * and after can be kept; then a pass forward keeps as near wish (cm, at each sample; no number: hold the
- * height before) as that lets it. False when no such path exists, out_stuck the sample where the
- * propagation ran dry.
+ * and after can be kept; then a pass forward keeps as near wish (cm, at each sample; no number:
+ * hold the height before) as that lets it. False when no such path exists, out_stuck the sample
+ * where the propagation ran dry.
  */
 bool corridor_path(std::span<const Vec2d> bands, std::span<const double> wish, double rate,
                    std::vector<float> &out_path, int &out_stuck);

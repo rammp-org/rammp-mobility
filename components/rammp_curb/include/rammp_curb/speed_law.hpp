@@ -493,7 +493,7 @@ public:
 
   /**
    * The leg's two motors' profiles run again here, on the commands they are sent (a 5-bar's hips;
-   * rad): a copy of the follower the robot base steps for each (rammp::motion::follower), given the
+   * rad): a copy of the follower the robot base steps for each (rammp::motion::Follower), given the
    * same commands at the same times. Commands are the ones just sent, at simulation time now (s);
    * out_now is where the two setpoints stand now and out_next where they will a tick (dt) on.
    * max_rate and max_accel are the motors' own.
