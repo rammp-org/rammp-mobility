@@ -232,14 +232,26 @@ One written from nothing has `curb::PlanModel` to ask what a pose allows, and
 every planner needs: where a crossing starts, how long a wheel takes to lift and to land,
 a path through bands, and the rest of a schedule once its choices are made.
 
-**A plan is not taken on trust.** `plan()` holds what a planner makes to
-[`curb::check_plan`](components/rammp_curb/include/rammp_curb/check_plan.hpp) and refuses it,
-saying why, where the model has the robot closer to tipping than it may be, a leg out of its
-reach, a wheel on the edge, a lift too late to be over it, or anything faster than it can go. So
-a planner may come by its plans as it likes, a learned one too, and the robot is sent on none
-that breaks a rule. (`per-wheel` checks its own plans as it searches; `check_plan`, written apart
-from it, finds nothing wrong with those in the tests.) What the robot then meets that the plan
-did not have is the executor's to see, whoever planned.
+**A plan is not taken on trust**, however a planner comes by it, a learned one too. `plan()`
+puts it to two tests, and refuses one that fails either, saying why:
+
+- [`curb::check_plan`](components/rammp_curb/include/rammp_curb/check_plan.hpp) looks at the
+  plan alone: every pose stands and reaches, no wheel is on the edge, each is up as it comes to
+  it, and nothing, the seat too, goes faster than it can.
+- `curb::rehearse_plan` drives it once in the model, with the executor that would drive the
+  robot by it: some 25 ms on a PC for a crossing. That has to end, on its wheels and without a
+  fault.
+
+What the robot then meets that the model did not have is the executor's to see, whoever planned.
+
+`per-wheel` is the exception: it holds its plans to its own checks as it searches, and is not
+put to these. They find something wrong with one or two in a hundred of its plans on random curbs
+with the default tuning, and with one in nine to one in four where the tuning is varied, the more
+widely the more: mostly a front or rear wheel's lift begun too late (the planner does not reckon
+how far such a wheel goes forward as it rises; the slower the drive, the more), or a seat too slow
+to be where the plan has it. The executor brakes for a late wheel, and mostly crosses all the
+same. `check_plan(in, plan)` and `rehearse_plan(in, plan)` say it of
+any plan.
 
 ## Watching a crossing
 

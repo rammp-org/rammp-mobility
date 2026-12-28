@@ -1,8 +1,11 @@
 // The one interface of the curb's planners, the check their plans are held to, and the simple one
 // ("steady") beside the per-wheel search. On the made-up robot and curbs of made_up_robot.hpp.
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -18,6 +21,7 @@
 #include "rammp_curb/plan_task.hpp"
 #include "rammp_curb_sim/dry_run.hpp"
 #include "rammp_support/text.hpp"
+#include "rammp_support/threads.hpp"
 
 using namespace rammp;
 using namespace rammp::test;
@@ -140,6 +144,31 @@ TEST_CASE("Curb.CurbPlanner.PlansPassTheCheck") {
   }
 }
 
+TEST_CASE("Curb.CurbPlanner.PlansWithStopsAndSmoothingPass") {
+  // Where the search smooths its speeds, or stops on the way, its good plans pass too, and are
+  // driven: what is made of it is not refused for what it is.
+  int stops = 0;
+  for (const float smoothing : {0.0f, 10.0f}) {
+    for (const bool up : {true, false}) {
+      PlannerInput in = plan_on(plan_scenario("Square", up));
+      in.tuning.speed_smoothing_cm = smoothing;
+      in.tuning.max_planned_tilt_deg = 0.0f;
+      in.tuning.min_stability_margin = 5.0f;
+      in.tuning.min_speed_fraction = 0.6f;
+      const CurbSchedule plan = per_wheel_planner().plan(in);
+      const std::string what = text("%s, smoothed over %.0f cm", std::string(up ? "up" : "down"),
+                                    static_cast<double>(smoothing));
+      note(text("%s: %s", what, plan.summary));
+      if (check(what + ": planned", plan.is_valid())) {
+        stops += plan.planned_stops;
+        passes(what, in, plan);
+        check(what + ": and driven", rehearse_plan(in, plan).is_ok());
+      }
+    }
+  }
+  check(text("%d planned stops among them", stops), stops >= 4);
+}
+
 TEST_CASE("Curb.CurbPlanner.SteadyCrosses") {
   // The simple planner's plans: level, at one speed; they pass the check, and robots that lag cross
   // by them, kinematically and with the executor.
@@ -203,109 +232,22 @@ TEST_CASE("Curb.CurbPlanner.SteadyOfAnyStart") {
 
 TEST_CASE("Curb.CurbPlanner.WhatIsWrongIsRefused") {
   // A planner whose plan is not one to drive: refused, with what is wrong, and nothing to drive in
-  // it. What the check has to find is put into a plan that passes it.
+  // it.
   const PlannerInput in = plan_on(plan_scenario("Square", true));
-  const CurbSchedule good = steady_planner().plan(in);
-  REQUIRE(good.is_valid());
-  const double nan = nan_reading<double>();
-  const int mid = count(good.samples) / 2;
-  int first_up = 0;
-  while (good.samples[first_up].airborne_mask == 0) {
-    ++first_up;
-  }
   using Break = std::function<void(CurbSchedule &)>;
   const std::pair<const char *, Break> breaks[] = {
       {"no samples", [](CurbSchedule &p) { p.samples.clear(); }},
-      {"one sample", [](CurbSchedule &p) { p.samples.resize(1); }},
-      {"a wheel short", [](CurbSchedule &p) { p.wheels.pop_back(); }},
-      {"a wheel over", [](CurbSchedule &p) { p.wheels.push_back(p.wheels[0]); }},
-      {"samples no distance apart", [](CurbSchedule &p) { p.sample_cm = 0.0; }},
-      {"samples a number apart that is none", [&](CurbSchedule &p) { p.sample_cm = nan; }},
-      {"a height that is no number", [&](CurbSchedule &p) { p.samples[mid].b = nan; }},
-      {"a speed that is no number", [&](CurbSchedule &p) { p.samples[mid].v = nan; }},
-      {"a fore/aft without end",
-       [&](CurbSchedule &p) { p.samples[mid].x[1] = infinite_reading<double>(); }},
-      {"a landing that is no number", [&](CurbSchedule &p) { p.wheels[2].s_down = nan; }},
-      {"a sample missing", [&](CurbSchedule &p) { p.samples.erase(p.samples.begin() + mid); }},
-      {"from somewhere else", [](CurbSchedule &p) { p.origin += Vec2d(0.0, 5.0); }},
-      {"along another heading", [](CurbSchedule &p) { p.heading = Vec2d(0.8, 0.6); }},
-      {"wheels in another order", [](CurbSchedule &p) { std::swap(p.wheels[0], p.wheels[5]); }},
-      {"a landing before its lift", [](CurbSchedule &p) { p.wheels[1].s_down = 0.0; }},
-      {"a lift that waits for a later landing",
-       [](CurbSchedule &p) { p.wheels[kPlanFl].must_be_down_mask |= 1u << kPlanRl; }},
-      {"a lift that waits for itself",
-       [](CurbSchedule &p) { p.wheels[kPlanFl].must_be_down_mask |= 1u << kPlanFl; }},
-      {"a lift that waits for no wheel there is",
-       [](CurbSchedule &p) { p.wheels[kPlanFl].must_be_down_mask |= 1u << 20; }},
-      {"a wheel held up that stands on the ground",
-       [](CurbSchedule &p) { p.wheels[kPlanFl].held_from_start = true; }},
-      {"a narrower window", [](CurbSchedule &p) { p.wheels[kPlanCl].d_up += 3.0; }},
-      {"a wheel said to be down that is not",
-       [&](CurbSchedule &p) { p.samples[first_up + 2].airborne_mask = 0; }},
-      {"a lift too late to be over the edge",
-       [](CurbSchedule &p) { p.wheels[kPlanFl].s_lift_start = p.wheels[kPlanFl].s_clear - 1.0; }},
-      {"a landing sooner than the leg is down",
-       [](CurbSchedule &p) {
-         p.wheels[kPlanRr].s_down = p.wheels[kPlanRr].s_loaded = p.wheels[kPlanRr].s_land + 0.5;
-       }},
-      {"every wheel lifted at once",
-       [](CurbSchedule &p) {
-         for (WheelPlan &w : p.wheels) {
-           w.s_lift_start = p.wheels[0].s_lift_start;
-         }
-       }},
+      {"a height that is no number",
+       [](CurbSchedule &p) { p.samples[90].b = nan_reading<double>(); }},
       {"the chassis too high",
        [](CurbSchedule &p) {
          for (ScheduleSample &s : p.samples) {
            s.b += 15.0;
          }
        }},
-      {"the chassis a step up", [&](CurbSchedule &p) { p.samples[mid].b += 4.0; }},
-      {"the base tilted at once", [&](CurbSchedule &p) { p.samples[mid].pitch_deg = 3.0; }},
-      {"the base tilted too far",
-       [](CurbSchedule &p) {
-         for (ScheduleSample &s : p.samples) {
-           s.roll_deg = 30.0;
-         }
-       }},
-      {"the centre wheels a jump away", [&](CurbSchedule &p) { p.samples[mid].x[0] += 5.0; }},
-      {"at rest on the way",
-       [&](CurbSchedule &p) { p.samples[mid].v = p.samples[mid].v_drive = 0.0; }},
-      {"slower than the floor",
-       [&](CurbSchedule &p) {
-         for (int k = mid; k < count(p.samples); ++k) {
-           p.samples[k].v = p.samples[k].v_drive = 4.0;
-         }
-       }},
-      {"faster than it can be",
-       [](CurbSchedule &p) {
-         for (ScheduleSample &s : p.samples) {
-           s.v = s.v_drive = 400.0;
-         }
-       }},
-      {"timed at another speed than it drives at",
-       [](CurbSchedule &p) {
-         for (ScheduleSample &s : p.samples) {
-           s.v_drive = s.v + 5.0;
-         }
-       }},
-      {"backward", [&](CurbSchedule &p) { p.samples[mid].v = p.samples[mid].v_drive = -10.0; }},
-      {"a stop it does not slow for", [&](CurbSchedule &p) { p.samples[mid].stop = true; }},
-      {"a rest where it does not stop",
-       [&](CurbSchedule &p) { p.samples[mid].dwell_seconds = 1000.0; }},
-      {"a margin it has not", [&](CurbSchedule &p) { p.samples[mid].margin += 1.0; }},
-      {"a lift eased by less than nothing", [](CurbSchedule &p) { p.wheels[0].t_ease = -1e300; }},
-      {"a landing in less than no time", [](CurbSchedule &p) { p.wheels[0].t_plant = -1.0; }},
-      {"a load taken for a quarter of an hour",
-       [](CurbSchedule &p) { p.wheels[0].t_load = 900.0; }},
-      {"a level-in that begins after it ends",
-       [](CurbSchedule &p) { p.level_in_from_s = p.level_from_s + 1.0; }},
-      {"levelled in in no time", [](CurbSchedule &p) { p.level_in_seconds = 0.0; }},
-      {"levelled in past the end", [](CurbSchedule &p) { p.level_from_s = 1e6; }},
       {"another curb's",
        [](CurbSchedule &p) { p = steady_planner().plan(plan_on(plan_scenario("Square", false))); }},
   };
-  passes("the plan they are made of", in, good);
   for (const auto &[what, spoil] : breaks) {
     const Made planner("spoilt", [&](const PlannerInput &asked) {
       CurbSchedule p = steady_planner().plan(asked);
@@ -324,6 +266,713 @@ TEST_CASE("Curb.CurbPlanner.WhatIsWrongIsRefused") {
     check(text("%s: nor does the executor", std::string(what)),
           !executor.begin(in, out, ExecMeasure(), why));
   }
+}
+
+namespace {
+/**
+ * What a plan says of itself made true of what it has come to: the sets off the ground, the margins,
+ * the corridor, the rests and the totals. So a plan with one thing wrong with it has that wrong, not
+ * its figures.
+ */
+void say_right(const PlannerInput &in, CurbSchedule &p) {
+  PlannerInput at = in;
+  at_plan_origin(at, p);
+  const PlanModel m(at);
+  const int num = count(p.samples);
+  const int k0 = clamp(round_to_int(p.level_from_s / p.sample_cm), 0, num - 1);
+  p.planned_stops = 0;
+  p.planned_max_tilt_deg = 0.0;
+  p.min_margin = p.narrowest_corridor_cm = 1e9;
+  std::vector<double> v(num);
+  for (int k = 0; k < num; ++k) {
+    ScheduleSample &s = p.samples[k];
+    v[k] = s.v_drive;
+    s.approach = k < k0;
+    InstantQuery q = planned_instant(m, p, k);
+    s.airborne_mask = q.airborne;
+    s.dwell_seconds = dwell_seconds(at, m, p, k);
+    p.planned_stops += s.stop ? 1 : 0;
+    p.planned_max_tilt_deg = max(p.planned_max_tilt_deg, inclination_deg(s.pitch_deg, s.roll_deg));
+    if (k < k0) {
+      continue;
+    }
+    const Vec2d heights = standing_heights(m, q, s.b, in.tuning.min_stability_margin);
+    s.b_lo = heights.x();
+    s.b_hi = heights.y();
+    q.seat_x = in.model.seat.shifts() ? s.seat_x : q.seat_x;
+    s.margin = m.evaluate(q, s.b, true).margin;
+    p.min_margin = min(p.min_margin, s.margin);
+    p.narrowest_corridor_cm = min(p.narrowest_corridor_cm, s.b_hi - s.b_lo);
+  }
+  p.planned_crossing_seconds = crossing_seconds(p);
+  CrossingStart start;
+  std::string why;
+  if (crossing_start(at, m, p.sample_cm, start, why)) {
+    p.level_in_from_s = level_in_begins(at, start.level_in, v, p.sample_cm);
+  }
+}
+
+/** The robot brought to rest at sample k and driven on from there, as fast as it does. */
+void stop_at(const PlannerInput &in, CurbSchedule &p, int k) {
+  p.samples[k].stop = true;
+  for (int j = 0; j < count(p.samples); ++j) {
+    ScheduleSample &s = p.samples[j];
+    const double to = abs(j - k) * p.sample_cm;
+    const double most = sqrt(2.0 * (j < k ? in.tuning.deceleration : in.tuning.acceleration) * to);
+    s.v = min(s.v, most);
+    s.v_drive = min(s.v_drive, most);
+  }
+}
+
+/** One thing put wrong in a plan that passes, and what the check says of it. */
+struct Wrong {
+  const char *what;
+  /** In what it says. */
+  const char *said;
+  std::function<void(CurbSchedule &)> spoil;
+  /** Its figures left as they were. */
+  bool as_it_is = false;
+};
+
+void finds(const std::string &of, const PlannerInput &in, const CurbSchedule &good,
+           const std::vector<Wrong> &all) {
+  passes(of, in, good);
+  {
+    CurbSchedule same = good;
+    say_right(in, same);
+    passes(of + ", its figures worked out again", in, same);
+  }
+  for (const Wrong &one : all) {
+    CurbSchedule p = good;
+    one.spoil(p);
+    if (!one.as_it_is) {
+      say_right(in, p);
+    }
+    const PlanCheck found = check_plan(in, p);
+    const bool said = any_of(found.wrong, [&](const std::string &wrong) {
+      return wrong.find(one.said) != std::string::npos;
+    });
+    check(text("%s: %s: found", of, std::string(one.what)), said && !found.is_ok());
+    if (!said) {
+      note(text("  %d wrong, and none '%s'", found.num_wrong, std::string(one.said)));
+      for (const std::string &wrong : found.wrong) {
+        note("  " + wrong);
+      }
+    }
+  }
+}
+
+/** The first sample with a wheel off the ground, and the last. */
+int first_up(const CurbSchedule &p) {
+  int k = 0;
+  while (p.samples[k].airborne_mask == 0) {
+    ++k;
+  }
+  return k;
+}
+int last_up(const CurbSchedule &p) {
+  int k = count(p.samples) - 1;
+  while (p.samples[k].airborne_mask == 0) {
+    --k;
+  }
+  return k;
+}
+/** Every sample from k on changed. */
+void from(CurbSchedule &p, int k, const std::function<void(ScheduleSample &)> &change) {
+  for (; k < count(p.samples); ++k) {
+    change(p.samples[k]);
+  }
+}
+PlannerInput with_seat(PlannerInput in, double speed) {
+  ModelSeat &seat = in.model.seat;
+  seat.has = true;
+  seat.zero_pivot = Vec2d(0.0, 30.0);
+  seat.mechanism_mass_kg = 5.0;
+  seat.payload_mass_kg = 40.0;
+  seat.payload_offset = Vec2d(0.0, 40.0);
+  seat.height_cm = 45.0;
+  seat.x_range = Vec2d(-20.0, 20.0);
+  seat.shift_speed_cm_s = speed;
+  return in;
+}
+} // namespace
+
+TEST_CASE("Curb.CurbPlanner.CheckOfAPlansForm") {
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  const double nan = nan_reading<double>();
+  std::vector<Wrong> all = {
+      {"a refusal", "it is no plan", [](CurbSchedule &p) { p.plan_class = PlanClass::REFUSED; }},
+      {"no samples", "it has 0 samples", [](CurbSchedule &p) { p.samples.clear(); }},
+      {"one sample", "it has 1 samples", [](CurbSchedule &p) { p.samples.resize(1); }},
+      {"samples without end", "it has 20001 samples",
+       [](CurbSchedule &p) { p.samples.resize(20001); }},
+      {"a wheel short", "and 5 wheels", [](CurbSchedule &p) { p.wheels.pop_back(); }},
+      {"a wheel over", "and 7 wheels", [](CurbSchedule &p) { p.wheels.push_back(p.wheels[0]); }},
+      {"samples no distance apart", "cm apart", [](CurbSchedule &p) { p.sample_cm = 0.0; }},
+      {"samples all but none apart", "cm apart", [](CurbSchedule &p) { p.sample_cm = 1e-9; }},
+      {"samples too far apart", "cm apart", [](CurbSchedule &p) { p.sample_cm = 5.0; }},
+      {"a sample missing", "its sample 90 is at",
+       [](CurbSchedule &p) { p.samples.erase(p.samples.begin() + 90); }},
+      {"from the side of the robot", "it is made from",
+       [](CurbSchedule &p) { p.origin += Vec2d(0.0, 0.5); }},
+      {"from before it", "it is made from", [](CurbSchedule &p) { p.origin += Vec2d(0.5, 0.0); }},
+      {"from well behind it", "it is made from",
+       [](CurbSchedule &p) { p.origin -= Vec2d(2.0, 0.0); }},
+      {"along another heading", "it is made from",
+       [](CurbSchedule &p) { p.heading = unit(Vec2d(1.0, 0.02)); }},
+      {"a level-in before the plan", "its level-in is from",
+       [](CurbSchedule &p) { p.level_in_from_s = -1.0; }},
+      {"one that begins after it ends", "its level-in is from",
+       [](CurbSchedule &p) { p.level_in_from_s = p.level_from_s + 0.5; }},
+      {"one past the end", "its level-in is from", [](CurbSchedule &p) { p.level_from_s = 1e6; }},
+      {"wheels in another order", "its wheel 0 is leg 5's",
+       [](CurbSchedule &p) { std::swap(p.wheels[0], p.wheels[5]); }},
+      {"a landing before its lift", "are out of order",
+       [](CurbSchedule &p) { p.wheels[1].s_down = 0.0; }},
+      {"a load past the end", "are out of order",
+       [](CurbSchedule &p) { p.wheels[1].s_loaded = p.samples.back().s + 1.0; }},
+      {"a lift in less than no time", "times are none it can have",
+       [](CurbSchedule &p) { p.wheels[0].t_lift = p.wheels[0].t_lift_min = -1.0; }},
+      {"eased by more than it takes", "times are none it can have",
+       [](CurbSchedule &p) { p.wheels[0].t_ease = p.wheels[0].t_lift + 0.5; }},
+      {"never sooner than later", "times are none it can have",
+       [](CurbSchedule &p) { p.wheels[0].t_lift_min = p.wheels[0].t_lift + 0.5; }},
+      {"a landing in less than no time", "times are none it can have",
+       [](CurbSchedule &p) { p.wheels[0].t_plant = -1.0; }},
+      {"a load taken for a quarter of an hour", "times are none it can have",
+       [](CurbSchedule &p) { p.wheels[0].t_load = 900.0; }},
+      {"a lift that all but stands still", "lift is eased to",
+       [](CurbSchedule &p) { p.wheels[0].lift_speed = 0.3; }},
+      {"a lift downward", "lift is eased to",
+       [](CurbSchedule &p) { p.wheels[0].lift_speed = -9.0; }},
+      {"a wheel held up that stands on the ground", "is held up from the start, and stands",
+       [](CurbSchedule &p) {
+         p.wheels[kPlanFl].held_from_start = true;
+         p.wheels[kPlanFl].s_lift_start = 0.0;
+       }},
+      {"a lift that waits for a later landing", "waits for the 'rear_left'",
+       [](CurbSchedule &p) { p.wheels[kPlanFl].must_be_down_mask |= 1u << kPlanRl; }},
+      {"one that waits for itself", "waits for the 'front_left'",
+       [](CurbSchedule &p) { p.wheels[kPlanFl].must_be_down_mask |= 1u << kPlanFl; }},
+      {"one that waits for no wheel there is", "a wheel there is not",
+       [](CurbSchedule &p) { p.wheels[kPlanFl].touch_suffices_mask |= 1u << 20; }},
+      {"said to be levelled in later", "the level-in is done there",
+       [](CurbSchedule &p) { p.samples[round_to_int(p.level_from_s) - 1].approach = false; }},
+      {"a wheel said to be down that is not", "by their lifts and landings",
+       [](CurbSchedule &p) { p.samples[first_up(p) + 2].airborne_mask = 0; }},
+      {"a narrower window", "keep-off window is",
+       [](CurbSchedule &p) { p.wheels[kPlanCl].d_up += 0.5; }},
+      {"a margin it has not", "and it says", [](CurbSchedule &p) { p.samples[90].margin += 0.5; }},
+      {"a rest where it does not stop", "it rests for",
+       [](CurbSchedule &p) { p.samples[90].dwell_seconds = 2.0; }},
+      {"heights it has not", "it says the robot stands at",
+       [](CurbSchedule &p) { p.samples[90].b_lo = -1e6; }},
+      {"stops it has not", "it says 2 stops", [](CurbSchedule &p) { p.planned_stops = 2; }},
+      {"a tilt it has not", "it says 0 stops",
+       [](CurbSchedule &p) { p.planned_max_tilt_deg = 1.0; }},
+      {"a least margin it has not", "it says 0 stops",
+       [](CurbSchedule &p) { p.min_margin += 1.0; }},
+      {"a corridor it has not", "it says 0 stops",
+       [](CurbSchedule &p) { p.narrowest_corridor_cm += 1.0; }},
+      {"a crossing without end", "it says the crossing takes",
+       [](CurbSchedule &p) { p.planned_crossing_seconds = 1e9; }},
+  };
+  // Every number of it no number, and one without end.
+  using P = CurbSchedule;
+  for (double P::*at :
+       {&P::sample_cm, &P::seat_end_x, &P::level_from_s, &P::level_in_seconds, &P::level_in_from_s,
+        &P::level_in_latest_s, &P::v_floor, &P::planned_max_tilt_deg, &P::min_margin,
+        &P::narrowest_corridor_cm, &P::planned_crossing_seconds, &P::approach_margin_cm,
+        &P::level_in_margin_cm}) {
+    all.push_back({"a number of the plan's that is none", "a number that is none",
+                   [at, nan](CurbSchedule &p) { p.*at = nan; }});
+    all.push_back({"one without end", "a number that is none",
+                   [at](CurbSchedule &p) { p.*at = infinite_reading<double>(); }});
+  }
+  using S = ScheduleSample;
+  for (double S::*at : {&S::s, &S::v, &S::v_drive, &S::b, &S::pitch_deg, &S::roll_deg, &S::seat_x,
+                        &S::margin, &S::b_lo, &S::b_hi, &S::dwell_seconds}) {
+    all.push_back({"a sample's number that is none", "its sample 90 has a number that is none",
+                   [at, nan](CurbSchedule &p) { p.samples[90].*at = nan; }});
+  }
+  all.push_back({"a fore/aft without end", "its sample 90 has a number that is none",
+                 [](CurbSchedule &p) { p.samples[90].x[1] = infinite_reading<double>(); }});
+  using W = WheelPlan;
+  for (double W::*at : {&W::d_up, &W::d_down, &W::eps, &W::lambda, &W::t_lift, &W::t_plant,
+                        &W::t_load, &W::t_ease, &W::lift_speed, &W::t_lift_min, &W::s_lift_start,
+                        &W::s_clear, &W::s_land, &W::s_down, &W::s_loaded}) {
+    all.push_back({"a wheel's number that is none", "wheel has a number that is none",
+                   [at, nan](CurbSchedule &p) { p.wheels[2].*at = nan; }});
+  }
+  for (Wrong &one : all) {
+    one.as_it_is = true;
+  }
+  finds("form", in, good, all);
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfItsPoses") {
+  // Each with its figures right: a plan that lies of nothing, and is not one to drive.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  const int k0 = round_to_int(good.level_from_s), up = first_up(good), end = last_up(good);
+  finds("poses", in, good,
+        {
+            {"every wheel lifted at once", "never lifted together",
+             [](CurbSchedule &p) {
+               for (WheelPlan &w : p.wheels) {
+                 w.s_lift_start = p.wheels[0].s_lift_start;
+                 w.must_be_down_mask = 0;
+               }
+             }},
+            {"the chassis too high", "a leg cannot reach",
+             [](CurbSchedule &p) { from(p, 0, [](ScheduleSample &s) { s.b += 15.0; }); }},
+            {"the chassis too low as it levels in", "levelling in: a leg cannot reach",
+             [k0](CurbSchedule &p) {
+               for (int k = 0; k < k0; ++k) {
+                 p.samples[k].b -= 30.0;
+               }
+             }},
+            {"set down in the window", "carries the robot",
+             [](CurbSchedule &p) {
+               WheelPlan &w = p.wheels[kPlanCl];
+               w.s_land -= 14.0;
+               w.s_down -= 14.0;
+               w.s_loaded -= 14.0;
+             }},
+            {"no more than a height left", "has the heights",
+             [](CurbSchedule &p) { p.samples[90].b_lo = p.samples[90].b_hi = p.samples[90].b; },
+             true},
+            {"a height out of them", "has the heights",
+             [](CurbSchedule &p) { p.samples[90].b_lo = p.samples[90].b + 0.5; }, true},
+            {"the base tilted too far", "the base is inclined",
+             [end](CurbSchedule &p) {
+               for (int k = end + 5; k < count(p.samples); ++k) {
+                 p.samples[k].roll_deg = 9.0;
+               }
+             }},
+            {"left too low", "it ends with the chassis",
+             [end](CurbSchedule &p) {
+               for (int k = end + 5; k < count(p.samples); ++k) {
+                 p.samples[k].b -= min(5.0, 0.2 * (k - end - 5));
+               }
+             }},
+            {"left tilted", "it ends with the base inclined",
+             [end](CurbSchedule &p) {
+               for (int k = end + 5; k < count(p.samples); ++k) {
+                 p.samples[k].pitch_deg = min(2.0, 0.02 * (k - end - 5));
+               }
+             }},
+            {"left with a centre wheel forward", "it ends with the 'left_center' wheel",
+             [end](CurbSchedule &p) {
+               for (int k = end + 5; k < count(p.samples); ++k) {
+                 p.samples[k].x[0] += min(4.0, 0.1 * (k - end - 5));
+               }
+             }},
+        });
+  // Less margin than is asked for: the same plan, of one who asks for more.
+  PlannerInput more = in;
+  more.tuning.min_stability_margin = static_cast<float>(good.min_margin + 0.5);
+  const PlanCheck found = check_plan(more, good);
+  check("a margin under what is asked for", any_of(found.wrong, [](const std::string &w) {
+          return w.find("the margin is") != std::string::npos &&
+                 w.find("at least") != std::string::npos;
+        }));
+  // Stops: one whose wheels go where the robot does not stand meanwhile, two at once, one too
+  // early, one at the end.
+  finds("stops", in, good,
+        {
+            {"at speed", "it is to stop, and drives",
+             [up](CurbSchedule &p) { p.samples[up + 30].stop = true; }},
+            {"re-posing off its wheels", "re-posing:",
+             [&](CurbSchedule &p) {
+               stop_at(in, p, up + 12);
+               from(p, up + 13, [](ScheduleSample &s) { s.x[0] = s.x[1] = -20.0; });
+             }},
+            {"two next to each other", "past another",
+             [&](CurbSchedule &p) {
+               stop_at(in, p, end + 10);
+               stop_at(in, p, end + 12);
+             }},
+            {"before it is level", "before the level-in is done",
+             [&](CurbSchedule &p) { stop_at(in, p, k0 - 3); }},
+            {"at the end", "with nothing to go on to",
+             [&](CurbSchedule &p) { stop_at(in, p, count(p.samples) - 1); }},
+            {"at rest beside it", "for ever",
+             [&](CurbSchedule &p) {
+               stop_at(in, p, end + 10);
+               p.samples[end + 11].v = p.samples[end + 11].v_drive = 0.0;
+             }},
+            {"tilting at it", "the tilt changes at a planned stop",
+             [&](CurbSchedule &p) {
+               stop_at(in, p, end + 10);
+               from(p, end + 11, [](ScheduleSample &s) { s.pitch_deg = 0.05; });
+             }},
+        });
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfItsRates") {
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  const int up = first_up(good), end = last_up(good);
+  auto speed = [](ScheduleSample &s, double v) { s.v = s.v_drive = v; };
+  finds("rates", in, good,
+        {
+            {"faster than the drive", "the drive's",
+             [&](CurbSchedule &p) { speed(p.samples[end + 20], in.tuning.drive_speed + 1.0); }},
+            {"backward", "the drive's", [&](CurbSchedule &p) { speed(p.samples[end + 20], -5.0); }},
+            {"timed faster than it drives", "the drive's",
+             [&](CurbSchedule &p) { p.samples[end + 20].v_drive += 1.0; }},
+            {"timed slower than it drives", "it is timed at",
+             [&](CurbSchedule &p) { p.samples[end + 20].v_drive -= 1.0; }},
+            {"at rest on the way", "the speed is 1.0 cm/s, under the floor",
+             [&](CurbSchedule &p) { speed(p.samples[end + 20], 1.0); }},
+            {"slower than the floor", "under the floor",
+             [&](CurbSchedule &p) {
+               for (int k = end + 5; k < count(p.samples); ++k) {
+                 speed(p.samples[k], max(4.0, p.samples[k].v - 0.5 * (k - end - 5)));
+               }
+             }},
+            {"faster at once", "the speed goes from",
+             [&](CurbSchedule &p) {
+               from(p, end + 20, [&](ScheduleSample &s) { speed(s, in.tuning.drive_speed); });
+             }},
+            {"slower at once", "the speed goes from",
+             [&](CurbSchedule &p) {
+               from(p, 0, [&](ScheduleSample &s) { speed(s, s.s > end + 20 ? 9.0 : s.v); });
+             }},
+            {"from a speed the robot has not", "it begins at",
+             [&](CurbSchedule &p) { speed(p.samples[0], 2.0); }},
+            {"creeping, a little faster all the way", "it creeps",
+             [&](CurbSchedule &p) {
+               from(p, 1, [&](ScheduleSample &s) { speed(s, 1.0 + 1e-6 * s.s); });
+             }},
+            {"the chassis down as a wheel lands", "as a wheel takes load",
+             [&](CurbSchedule &p) {
+               const WheelPlan &w = p.wheels[kPlanFl];
+               for (ScheduleSample &s : p.samples) {
+                 s.b -= clamp(0.6 * (s.s - w.s_down), 0.0, 1.5);
+               }
+             }},
+            {"the chassis a step up", "the chassis' height changes",
+             [&](CurbSchedule &p) { from(p, end + 20, [](ScheduleSample &s) { s.b += 1.8; }); }},
+            {"a centre wheel a step forward", "wheel walks",
+             [&](CurbSchedule &p) { from(p, end + 40, [](ScheduleSample &s) { s.x[0] += 1.9; }); }},
+            {"a centre wheel aft faster than it may on the ground", "wheel walks",
+             [&](CurbSchedule &p) {
+               for (int k = end + 40; k < count(p.samples); ++k) {
+                 p.samples[k].x[1] += max(-1.9, -0.9 * (k - end - 40));
+               }
+             }},
+            {"the base tilted at once", "the base turns",
+             [&](CurbSchedule &p) {
+               from(p, end + 20, [](ScheduleSample &s) { s.pitch_deg = 0.4; });
+             }},
+            {"its turn begun at once", "the base's turn changes",
+             [&](CurbSchedule &p) {
+               for (int k = end + 20; k < count(p.samples); ++k) {
+                 p.samples[k].roll_deg = 0.08 * (k - end - 20);
+               }
+             }},
+        });
+  // Rolling in: no sooner slower than it brakes.
+  PlannerInput rolling = in;
+  rolling.entry_speed_cm_s = 30.0;
+  const CurbSchedule braking = steady_planner().plan(rolling);
+  REQUIRE(braking.is_valid());
+  finds("rolling in", rolling, braking,
+        {{"slower sooner than it can be", "cannot have braked", [&](CurbSchedule &p) {
+            for (int k = 1; k < up; ++k) {
+              p.samples[k].v = min(p.samples[k].v, max(9.0, 30.0 - 4.0 * k));
+              p.samples[k].v_drive = p.samples[k].v;
+            }
+          }}});
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfItsSeat") {
+  // The seat shifts so fast and no faster; the plan has it where it can be, or is none.
+  const PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), 12.0);
+  const CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  double least = 1e9, most = -1e9;
+  for (const ScheduleSample &s : good.samples) {
+    least = min(least, s.seat_x);
+    most = max(most, s.seat_x);
+  }
+  check(text("a plan whose seat shifts (%.1f to %.1f cm)", least, most), most - least > 10.0);
+  check("as it is planned to", good.seat_planned);
+  const int end = last_up(good), k0 = round_to_int(good.level_from_s);
+  finds(
+      "seat", in, good,
+      {
+          {"it jumps", "cm behind where it is planned",
+           [&](CurbSchedule &p) { from(p, end + 20, [](ScheduleSample &s) { s.seat_x = -5.0; }); }},
+          {"it shifts unplanned", "not as it is planned to",
+           [](CurbSchedule &p) { p.seat_planned = false; }},
+          {"out of its reach", "out of its reach",
+           [&](CurbSchedule &p) { from(p, end + 5, [](ScheduleSample &s) { s.seat_x = 25.0; }); }},
+          {"left out of its reach", "the seat ends at",
+           [](CurbSchedule &p) { p.seat_end_x = -30.0; }},
+          {"elsewhere until the robot is level", "before the level-in is done, and at",
+           [&](CurbSchedule &p) {
+             for (int k = 0; k < k0; ++k) {
+               p.samples[k].seat_x += 5.0;
+             }
+           }},
+          {"timed at a speed the drive is not slowed to", "the seat's shift slows it to",
+           [&](CurbSchedule &p) {
+             from(p, end + 20, [](ScheduleSample &s) { s.v_drive = 0.4 * s.v; });
+           }},
+          {"shifting too far for a planned stop's rest", "re-posing:",
+           [&](CurbSchedule &p) {
+             stop_at(in, p, first_up(p) + 12);
+             from(p, first_up(p) + 13, [](ScheduleSample &s) { s.seat_x = 20.0; });
+           }},
+      });
+  // Slower than the drive is timed at under its shift: planned at one speed, driven at less.
+  PlannerInput slowed = in;
+  slowed.model.seat.fore_slow_down_cm_s = 12.0;
+  passes("a drive that slows as the seat shifts", slowed, steady_planner().plan(slowed));
+  passes("the per-wheel search's", slowed, per_wheel_planner().plan(slowed));
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfItsTiming") {
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  const double level = good.level_from_s;
+  finds("timing", in, good,
+        {
+            {"levelled in sooner than the legs do", "and the robot's from",
+             [](CurbSchedule &p) { p.level_in_seconds *= 0.5; }},
+            {"levelled in by too late", "and the robot's from",
+             [](CurbSchedule &p) { p.level_in_latest_s += 5.0; }},
+            {"level further on", "and the robot's from",
+             [](CurbSchedule &p) { p.level_from_s -= 3.0; }},
+            {"no room for its level-in", "and the robot's from",
+             [](CurbSchedule &p) { p.level_in_from_s = p.level_from_s; }, true},
+            {"levelled in standing, driving", "it is levelled in on the way, not standing still",
+             [](CurbSchedule &p) { p.level_in_at_rest = true; }},
+            {"levelled in at once", "it is levelled in on the way, not at once",
+             [](CurbSchedule &p) { p.level_in_at_once = true; }},
+            {"in its window elsewhere", "is in its window from",
+             [](CurbSchedule &p) { p.wheels[kPlanCr].s_clear += 3.0; }},
+            {"out of it elsewhere", "is in its window from",
+             [](CurbSchedule &p) { p.wheels[kPlanCr].s_land -= 5.0; }},
+            {"carried on for nothing", "is in its window from",
+             [](CurbSchedule &p) {
+               WheelPlan &w = p.wheels[kPlanRr];
+               w.s_land += 12.0;
+               w.s_down += 12.0;
+               w.s_loaded += 12.0;
+             }},
+            {"lifted before it is level", "before the level-in is done at",
+             [level](CurbSchedule &p) { p.wheels[kPlanFl].s_lift_start = level - 3.0; }},
+            {"lifted too late to be over the edge", "comes over the edge with",
+             [](CurbSchedule &p) {
+               p.wheels[kPlanFl].s_lift_start = p.wheels[kPlanFl].s_clear - 1.0;
+             }},
+            {"eased so that it is late", "comes over the edge with",
+             [](CurbSchedule &p) { p.wheels[kPlanFl].lift_speed = 4.5; }},
+            {"begun long before", "s ahead, and takes",
+             [](CurbSchedule &p) { p.wheels[kPlanFl].t_lift = 12.0; }},
+            {"eased, and not said to be", "0.00 eased",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].t_lift += 1.0; }},
+            {"not waiting for the centre wheels", "does not wait for landings it needs",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].must_be_down_mask = 0; }},
+            {"waiting only for a touch", "waits only for a touch",
+             [](CurbSchedule &p) {
+               p.wheels[kPlanRl].touch_suffices_mask = p.wheels[kPlanRl].must_be_down_mask;
+             }},
+            {"standing on what only touches", "takes a centre wheel to carry",
+             [](CurbSchedule &p) { p.touch_carries = true; }},
+            {"begun by its time before it is by its place", "and by its own time",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].t_lift += 0.6; }},
+            {"given no time to lift", "wheel's lift is given",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].t_lift_min = 0.0; }},
+            {"given no time to land", "landing is given",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].t_plant = 0.0; }},
+            {"loaded half a metre on", "landing is given",
+             [](CurbSchedule &p) { p.wheels[kPlanRl].s_loaded += 50.0; }},
+            {"going on for nothing", "it goes on for",
+             [](CurbSchedule &p) {
+               ScheduleSample last = p.samples.back();
+               for (int k = 0; k < 250; ++k) {
+                 last.s += p.sample_cm;
+                 p.samples.push_back(last);
+               }
+             }},
+            {"down sooner than the leg is", "after its window",
+             [](CurbSchedule &p) {
+               WheelPlan &w = p.wheels[kPlanRr];
+               w.s_down = w.s_loaded = w.s_land + 0.5;
+             }},
+        });
+  // Legs so slow that they are not there in the level-in's time.
+  PlannerInput slow = in;
+  slow.tuning.leg_speed = 15.0f;
+  const CurbSchedule slowly = steady_planner().plan(slow);
+  REQUIRE(slowly.is_valid());
+  finds("slow legs", slow, slowly,
+        {{"further from the stance than its time", "in the level-in, which takes",
+          [](CurbSchedule &p) { from(p, 0, [](ScheduleSample &s) { s.b -= 8.0; }); }}});
+  // The chassis coming down on a leg that rises more slowly.
+  const PlannerInput down = plan_on(plan_scenario("Square", false));
+  const CurbSchedule lower = steady_planner().plan(down);
+  REQUIRE(lower.is_valid());
+  finds("coming down", down, lower,
+        {{"held up by a leg on its way up", "holds the chassis", [&](CurbSchedule &p) {
+            WheelPlan &w = p.wheels[kPlanFl];
+            const double at = max(p.level_from_s, w.s_clear - 45.0);
+            w.s_lift_start = at;
+            w.lift_speed = 4.0;
+            for (ScheduleSample &s : p.samples) {
+              s.b = max(s.b, min(21.0, 21.0 - 0.8 * 18.0 / max(1.0, s.v) * (s.s - at)));
+            }
+          }}});
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfTheStance") {
+  // Stances that say how the robot has to be levelled in: standing still, or at the speed it has.
+  // A plan that does it otherwise is none, whoever made it.
+  int at_rest = 0, held = 0;
+  for (int off = 0; off <= 9; ++off) {
+    for (const int up : {kPlanFl, kPlanRl}) {
+      PlannerInput in = plan_on(plan_scenario("Square", true));
+      in.entry_speed_cm_s = off % 2 == 0 ? 0.0 : 12.0;
+      in.model.center_of_mass = Vec3d((up == kPlanFl ? -1.0 : 1.0) * off, 0.0, 60.0);
+      for (const int leg : {up, up + 1}) {
+        in.legs[leg].off_ground = true;
+        in.legs[leg].measured[1] += 3.0;
+        in.legs[leg].measured[0] = in.model.legs[leg].four_bar.x_at(in.legs[leg].measured.y());
+      }
+      CrossingStart start;
+      std::string why;
+      const PlanModel model(in);
+      if (!crossing_start(in, model, 1.0, start, why) ||
+          !(start.level_in.at_rest ? at_rest == 0 : start.level_in.hold_speed && held == 0)) {
+        continue;
+      }
+      const CurbSchedule plan = steady_planner().plan(in);
+      note(text("%d: %s", off, plan.summary));
+      if (!plan.is_valid()) {
+        continue;
+      }
+      if (plan.level_in_at_rest && at_rest++ == 0) {
+        finds("standing", in, plan,
+              {{"driven off in it", "it is levelled in standing still, not at once",
+                [](CurbSchedule &p) {
+                  p.level_in_at_rest = false;
+                  p.level_in_at_once = true;
+                }}});
+      }
+      if (plan.hold_speed_through_level_in && held++ == 0) {
+        finds("rolling", in, plan,
+              {{"braked in it", "it is levelled in at its speed, not at once",
+                [](CurbSchedule &p) {
+                  p.hold_speed_through_level_in = false;
+                  p.level_in_at_once = true;
+                }},
+               {"slowed in it", "it holds its speed through the level-in", [](CurbSchedule &p) {
+                  p.samples[1].v = p.samples[1].v_drive = p.samples[1].v - 0.5;
+                }}});
+      }
+    }
+  }
+  check(text("a stance to level in at rest from (%d), and one to hold its speed in (%d)", at_rest,
+             held),
+        at_rest > 0 && held > 0);
+}
+
+TEST_CASE("Curb.CurbPlanner.CheckOfWhatIsAskedFor") {
+  // The input, or its tuning, no better than the plan: nothing passes, and nothing breaks.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = steady_planner().plan(in);
+  auto says = [&](const char *what, const PlannerInput &asked, const std::string &said) {
+    const PlanCheck found = check_plan(asked, good);
+    check(text("%s: %s", std::string(what), found.wrong.empty() ? "passes" : found.wrong[0]),
+          !found.is_ok() && found.wrong[0].find(said) != std::string::npos);
+  };
+  PlannerInput asked = in;
+  asked.origin_z = nan_reading<double>();
+  says("no number", asked, "is none");
+  asked = in;
+  asked.terrain.valid = false;
+  says("no terrain", asked, "no terrain");
+  asked = in;
+  asked.terrain.edge_point[0] -= 70.0;
+  check("a curb the robot stands at",
+        any_of(check_plan(asked, good).wrong, [](const std::string &wrong) {
+          return wrong.find("a crossing begun part way") != std::string::npos;
+        }));
+  for (float Tuning::*limit :
+       {&Tuning::min_stability_margin, &Tuning::min_corridor_cm, &Tuning::max_planned_tilt_deg,
+        &Tuning::drive_speed, &Tuning::base_height_speed, &Tuning::tilt_rate_deg_per_sec,
+        &Tuning::swing_clearance}) {
+    asked = in;
+    asked.tuning.*limit = nan_reading<float>();
+    says("a limit that is no number", asked, "is no number");
+  }
+  for (const int legs : {0, 2, 9, 40}) {
+    asked = in;
+    asked.legs.resize(legs, in.legs[0]);
+    asked.model.legs.resize(legs, in.model.legs[0]);
+    CurbSchedule p = good;
+    p.wheels.resize(legs);
+    check(text("%d legs", legs), !check_plan(asked, p).is_ok());
+    check(text("%d legs: refused", legs), !steady_planner().plan(asked).is_valid());
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.Rehearsed") {
+  // A plan is driven once in the model before a robot is: what comes to grief there is refused,
+  // whatever of the plan it comes of. (The check has a rule for each of these too, and is not asked
+  // here.)
+  PlannerInput in = plan_on(plan_scenario("Square", false));
+  CurbSchedule good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  auto rehearsed = [&](const char *what, const char *said,
+                       const std::function<void(CurbSchedule &)> &spoil) {
+    CurbSchedule p = good;
+    spoil(p);
+    say_right(in, p);
+    const PlanCheck found = rehearse_plan(in, p);
+    const bool is_said = any_of(found.wrong, [&](const std::string &wrong) {
+      return said && wrong.find(said) != std::string::npos;
+    });
+    check(text("%s: '%s'", std::string(what), found.wrong.empty() ? "" : found.wrong[0]),
+          said ? is_said : found.is_ok());
+  };
+  rehearsed("as it is", nullptr, [](CurbSchedule &) {});
+  rehearsed("the front wheels' lifts long, and begun by that long before", "cm inside its wheels",
+            [](CurbSchedule &p) {
+              for (const int leg : {kPlanFl, kPlanFr}) {
+                p.wheels[leg].t_lift += 2.6;
+                p.wheels[leg].lift_speed = 4.1;
+              }
+            });
+  rehearsed("at rest for ever", "it is not done",
+            [](CurbSchedule &p) { from(p, 1, [](ScheduleSample &s) { s.v = s.v_drive = 0.0; }); });
+  in = plan_on(plan_scenario("Square", true));
+  good = steady_planner().plan(in);
+  REQUIRE(good.is_valid());
+  rehearsed("a wheel set down where the edge is", "it faults", [](CurbSchedule &p) {
+    WheelPlan &w = p.wheels[kPlanCl];
+    w.d_down -= 12.0;
+    w.s_land -= 12.0;
+    w.s_down -= 12.0;
+    w.s_loaded -= 12.0;
+  });
+  // And no planner's plan is spared it: here for a stance that cannot be, its base inclined and its
+  // legs not, in which the executor never gets the robot level.
+  PlannerInput askew = in;
+  askew.attitude_deg = Vec2d(-3.0, 0.0);
+  const CurbSchedule out = steady_planner().plan(askew);
+  check(text("refused: %s", out.summary),
+        !out.is_valid() && out.summary.find("driven in the model") != std::string::npos);
 }
 
 TEST_CASE("Curb.CurbPlanner.MadeOfAnother") {
@@ -453,4 +1102,83 @@ TEST_CASE("Curb.CurbPlanner.ReplansAreItsOwn") {
   note(text("%d re-plans asked for, %d driven", asked, run.replans));
   check("asked for one", asked > 0);
   check(text("driven by one, and across (%s)", run.fault_why), run.replans > 0 && run.done);
+}
+
+TEST_CASE("Curb.CurbPlanner.ReplansAreWhoseThePlanIs") {
+  // Where a run names nobody, whoever made the plan plans it again, found by the plan's word; and a
+  // re-plan that finds no crossing is said, for there the robot is stopped.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  int asked = 0;
+  bool refuse = false;
+  const Made planner("mine", [&](const PlannerInput &with) {
+    ++asked;
+    CurbSchedule none;
+    none.summary = "not again";
+    return refuse ? none : steady_planner().plan(with);
+  });
+  const CurbSchedule plan = planner.plan(in);
+  REQUIRE(plan.is_valid());
+  ExecDryRunOptions options;
+  options.true_offset_cm = Vec2d(-2.0, 0.0);
+  for (const bool refused : {false, true}) {
+    asked = 0;
+    refuse = refused;
+    const ExecDryRunResult run = exec_dry_run(in, plan, options);
+    check(text("asked for one (%d)", asked), asked > 0);
+    check_equal("driven by it", run.replans > 0, !refused);
+    check(text("refused: '%s'", run.replan_refused),
+          (run.replan_refused.find("not again") != std::string::npos) == refused);
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.OnACoarseTick") {
+  // Sixteen ticks a second, as a slow simulation has: the chassis goes down by more in one than its
+  // wheels are taken to be off the ground by, and they carry it all the same.
+  for (const bool up : {true, false}) {
+    const PlannerInput in = plan_on(plan_scenario("Square", up));
+    const CurbSchedule plan = steady_planner().plan(in);
+    ExecDryRunOptions options;
+    options.dt = 1.0 / 16.0;
+    const ExecDryRunResult run = exec_dry_run(in, plan, options);
+    check(text("%s: crossed, %.2f cm inside its wheels (%s)", std::string(up ? "up" : "down"),
+               run.min_margin_cm, run.fault_why),
+          run.done && !run.faulted && run.min_margin_cm > 0.0);
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.TasksOutliveNoPlanner") {
+  // Asked again before the last plan is made, a task drops one that nobody has begun and lets one
+  // under way finish -- and is not gone, nor done waiting, before that is, so that a planner may go
+  // once its tasks have been waited for.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  rammp::Threads threads(2);
+  for (rammp::Workers *workers :
+       {static_cast<rammp::Workers *>(nullptr), static_cast<rammp::Workers *>(&threads)}) {
+    rammp::Workers::use(workers);
+    std::atomic<int> begun{0}, made{0};
+    CurbSchedule last;
+    {
+      const auto planner = std::make_unique<Made>("slow", [&](const PlannerInput &) {
+        ++begun;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ++made;
+        CurbSchedule none;
+        none.summary = "slept";
+        return none;
+      });
+      PlanTask task;
+      for (int n = 0; n < 6; ++n) {
+        task.launch(in, *planner);
+        std::this_thread::sleep_for(std::chrono::milliseconds(n % 3 == 0 ? 5 : 0));
+      }
+      task.wait();
+      check_equal("none under way once waited for", begun.load(), made.load());
+      check("the last is there", task.take(last) && last.summary == "slept");
+      task.launch(in, *planner);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check_equal("nor once the task is gone", begun.load(), made.load());
+    check(text("%d of 7 made", made.load()), made.load() >= 1 && made.load() <= 7);
+  }
+  rammp::Workers::use(nullptr);
 }
