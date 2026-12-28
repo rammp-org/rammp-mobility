@@ -19,6 +19,9 @@ flowchart LR
     level["level::Law::step"]
     subgraph crossing["a curb"]
       fit["curb::fit_terrain"] -- Terrain --> plan["curb::plan_crossing"] -- CurbSchedule --> exec["curb::Executor::tick"]
+      stab["stability"] -- "how far from tipping" --> plan
+      stab --> exec
+      watch["monitor"] -- "on, slower, hold, stop" --> exec
     end
   end
   sense -- Inputs --> level -- Outputs --> act
@@ -35,7 +38,10 @@ flowchart LR
 | `rammp_motion` | a setpoint that follows its commands no faster than an actuator can. | `rammp_math` |
 | `rammp_level_sim` | a made-up robot on made-up ground (slopes, ramps, crests, knocks, late and noisy sensors) that the law is run against, for tests. | `rammp_level`, `rammp_motion` |
 | `rammp_linkage` | where a leg's wheel is for its motors' angles, and back: the 4-bar crank-rocker and the parallel 5-bar. | `rammp_math`, `rammp_support` |
-| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, and the executor that carries it out against what is measured; with them the robot's model (its centre of mass and how far it is from tipping), a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
+| `rammp_terrain` | the ground ahead as two planes and the edge between them. Header-only. | `rammp_math` |
+| `rammp_stability` | how far a robot on wheels is from tipping, as it would stand and as it is measured: its centre of mass with its legs and its seat where they are, where each wheel touches a slope, and what braking and speeding up take off it. | `rammp_math`, `rammp_support` |
+| `rammp_monitor` | what stops a robot on its way over a curb, whatever drives it: the ground against the terrain it was told of, its attitude, its margin, its legs, a wheel's rim, readings that are lost, a chassis that runs away. | `rammp_terrain`, `rammp_math`, `rammp_support` |
+| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, and the executor that carries it out against what is measured; with them the robot's model, a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_stability`, `rammp_monitor`, `rammp_terrain`, `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
 | `rammp_curb_sim` | a plan followed step by step on its own, for tests: is every wheel clear, does the robot stand. | `rammp_curb` |
 | `rammp_support` | what the others are written with: settings that are changed by name while the program runs, work done side by side by whatever the program has for it, a vector that starts without allocating, text, scopes. | |
 
@@ -187,6 +193,70 @@ A setting is there in a program that uses the part it belongs to, from `main()`
 on (`find` gives a null pointer for one that is not): so no plan while the
 program's own global objects are still being made.
 
+## Watching a crossing
+
+The executor's checks are parts of their own, for whatever else takes a robot over a
+curb: a controller being tried, a learned one, a person at a stick. `rammp_stability`
+says how far the robot is from tipping, and `rammp_monitor` what is to be done about
+that and about the rest of what is measured. Neither needs the planner, or keeps more
+than a few numbers.
+
+```cpp
+#include <algorithm>
+#include <vector>
+
+#include "rammp_monitor/watches.hpp"
+#include "rammp_stability/margin.hpp"
+using namespace rammp;
+
+std::vector<stability::Leg> legs = ...;       // each wheel's place across, radius, tread, mass
+stability::Robot robot{legs, seat, center_of_mass, mass_kg}; // looks at the legs, copies none
+
+monitor::AttitudeWatch attitude;              // each remembers how long something has lasted
+monitor::MarginWatch margin;
+monitor::TerrainWatch ground;
+monitor::ReadingWatch readings;
+
+// Every tick, with what was measured. (The accelerations are not: they are the most the robot may
+// speed up and brake by from here, in cm/s^2, both positive.)
+const stability::PoseMargin stands = stability::measured_margin(
+    robot, chassis_frame, wheel_xz, wheels, measured_seat, heading, acceleration, deceleration);
+const monitor::Verdict verdict = std::max(
+    {margin.tick(stands.dynamic_cm, least_margin_cm, dt),
+     attitude.tick(monitor::attitude_error_deg(measured, planned), filtered_error, fault_deg, dt),
+     ground.tick(monitor::check_terrain(ground_ahead, probes, Vec2d{}), allowed_cm, dt),
+     readings.tick(is_missing, dt)}); // a wheel's traces, or where a seat that moves is
+// OK: on. SLOW: slower. HOLD: brake, lift nothing, wait. FAULT: stop, and give it up -- for good:
+// a watch says what is so now, and may say OK again after it.
+```
+
+[`example/monitor`](example/monitor/monitor_example.cpp) is a whole program: a robot
+on four wheels, one of them lifted over a curb, that sinks towards the corner that
+nothing holds up.
+
+```
+$ build/test/monitor_example
+  time    off level   from tipping   its wheel over the ground
+ 0.00 s    0.0 deg        5.5 cm        14.0 cm   on
+ 2.04 s    2.2 deg        5.7 cm         2.2 cm   slower
+ 2.98 s    4.2 deg        4.4 cm         0.5 cm   hold
+ 3.14 s    4.5 deg        4.2 cm         0.2 cm   stop
+```
+
+A reading that is no number is past every limit here, not fine; so is anything where the
+limit is none. What the watches cannot know is the caller's to see to:
+
+- a sensor that has stopped and still answers;
+- one that answers with nothing: no traces are no ground that is wrong. `monitor::ReadingWatch`
+  counts what it is told was not measured;
+- where a seat that moves is. Its rider is most of the weight: a margin reckoned with the seat
+  elsewhere than it is can be centimetres too good;
+- how long a tick was. They count time by what they are told: with every tick 0 long, nothing
+  lasts long enough to be a fault.
+
+Both compute in `double`, as `rammp_curb` does. For up to eight legs,
+`rammp_stability` allocates nothing.
+
 ## Building and testing on a PC
 
 ```sh
@@ -206,7 +276,7 @@ From another CMake project:
 FetchContent_Declare(rammp_mobility
   GIT_REPOSITORY https://github.com/rammp-org/rammp-mobility.git GIT_TAG main)
 FetchContent_MakeAvailable(rammp_mobility)
-target_link_libraries(my_controller PRIVATE rammp::level rammp::curb)
+target_link_libraries(my_controller PRIVATE rammp::level rammp::curb) # or rammp::stability, rammp::monitor alone
 ```
 
 ## On a microcontroller: float
