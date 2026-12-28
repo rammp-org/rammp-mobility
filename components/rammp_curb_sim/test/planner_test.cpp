@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <numbers>
@@ -18,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,10 +35,12 @@
 #include "rammp_curb_sim/dry_run.hpp"
 #include "rammp_linkage/four_bar_spec.hpp"
 #include "rammp_math/math.hpp"
+#include "rammp_support/clock.hpp"
 #include "rammp_support/lists.hpp"
 #include "rammp_support/scope.hpp"
 #include "rammp_support/setting.hpp"
 #include "rammp_support/text.hpp"
+#include "rammp_support/threads.hpp"
 
 using namespace rammp;
 using namespace rammp::test;
@@ -1507,7 +1511,7 @@ TEST_CASE("Curb.Planner.LowerEarly") {
 }
 
 TEST_CASE("Curb.Planner.TouchdownSpeed") {
-  // No touchdown band (Curb.touchdown_band_cm) but where one is set below.
+  // No touchdown band (Curb.TouchdownBandCm) but where one is set below.
   const SettingFor no_band("Curb.TouchdownBandCm", 0.0f);
   if (!check("the touchdown band set to 0 for the test", no_band.found())) {
     return;
@@ -1543,7 +1547,7 @@ TEST_CASE("Curb.Planner.TouchdownSpeed") {
   Tuning off;
   check_equal("off: down at Speed", rammp::curb::descent_seconds(15.0, 60.0, off), 0.25, 1e-9);
 
-  // A touchdown band (Curb.touchdown_band_cm): through it at touchdown_speed,
+  // A touchdown band (Curb.TouchdownBandCm): through it at touchdown_speed,
   // above it slowing onto it; the time to come down still the cap integrated.
   const double before15 = rammp::curb::descent_seconds(15.0, 60.0, t);
   {
@@ -1619,14 +1623,401 @@ TEST_CASE("Curb.Planner.PlanInStep") {
     check(text("run %d: the launch's time leaves the wait out (%.2f ms launch, the plan %.1f ms)",
                run, 1000.0 * task.launch_seconds(), got.plan_ms),
           task.launch_seconds() < 0.001 * got.plan_ms);
+    check(text("run %d: how long the caller was held (%.1f ms)", run, 1000.0 * task.held_seconds()),
+          task.held_seconds() >= 0.0009 * got.plan_ms);
     check(text("run %d: the pending time has it (%.1f ms pending, the plan %.1f ms)", run,
                1000.0 * task.pending_seconds(), got.plan_ms),
           task.pending_seconds() >= 0.001 * got.plan_ms - 0.001);
   }
+  in_step->set_number(0);
+  // Not waited for: the caller is not held; and one that goes without having been asked for, or
+  // begun, is not made for that.
+  double launched = 0.0;
+  {
+    rammp::curb::PlanTask task;
+    task.launch(in);
+    check_equal("in the background: not held", task.held_seconds(), 0.0, 0.0);
+    launched = rammp::clock_seconds();
+  }
+  check("one that is not wanted is not made",
+        rammp::clock_seconds() - launched < 0.0002 * sync.plan_ms);
+}
+
+TEST_CASE("Curb.Planner.DamagedInputRefused") {
+  // What is read from a file that is damaged, or put together wrong, is refused with why: planned
+  // from, it would be read past its lists' ends.
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  check_equal("one that is whole", rammp::curb::problem(in), std::string());
+  const auto refused = [&](const char *what, const char *why, const auto &damage) {
+    rammp::curb::PlannerInput bad = in;
+    damage(bad);
+    const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(bad);
+    check(text("%s: %s", what, plan.summary),
+          !plan.is_valid() && mentions(plan.summary, why) &&
+              mentions(plan.summary, rammp::curb::problem(bad)));
+  };
+  const int centre = index_of(in.model.legs, [](const rammp::curb::ModelLeg &leg) {
+    return leg.kind == rammp::curb::LegKind::FIVE_BAR;
+  });
+  const int corner = index_of(in.model.legs, [](const rammp::curb::ModelLeg &leg) {
+    return leg.kind == rammp::curb::LegKind::FOUR_BAR;
+  });
+  if (!check("it has legs of both kinds", centre != rammp::kNone && corner != rammp::kNone)) {
+    return;
+  }
+  // (The n-th of its fields, where it is one of these.)
+  const auto field = [](auto &of, int which, const auto &change) {
+    int at = 0;
+    of.fields([&](auto &value) {
+      if (at++ == which) {
+        change(value);
+      }
+    });
+  };
+  const auto one_more = [](auto &value) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, int>) {
+      value += 1;
+    } else if constexpr (requires { value.pop_back(); }) {
+      value.pop_back();
+    }
+  };
+  refused("a grid of fewer cells", "grid",
+          [&](auto &bad) { field(bad.legs[centre].grid, 0, one_more); });
+  refused("a grid that says it is wider", "grid",
+          [&](auto &bad) { field(bad.legs[centre].grid, 4, one_more); });
+  refused("a grid that says it is higher", "grid",
+          [&](auto &bad) { field(bad.legs[centre].grid, 5, one_more); });
+  for (int list = 0; list < 3; ++list) {
+    refused("a table with one list shorter", "table",
+            [&](auto &bad) { field(bad.model.legs[corner].four_bar, list, one_more); });
+  }
+  refused("a leg too few", "legs", [&](auto &bad) { bad.legs.pop_back(); });
+  refused("a table with a height that is none", "table", [&](auto &bad) {
+    field(bad.model.legs[corner].four_bar, 1,
+          [](auto &value) { value[7] = nan_reading<double>(); });
+  });
+  refused("a table whose heights go back", "table", [&](auto &bad) {
+    field(bad.model.legs[corner].four_bar, 0, [](auto &value) { std::swap(value[3], value[9]); });
+  });
+  refused("a wheel smaller than none", "wheel",
+          [&](auto &bad) { bad.model.legs[corner].radius_cm = -2.0; });
+  refused("a wheel as large as a town", "wheel",
+          [&](auto &bad) { bad.model.legs[corner].radius_cm = 1e12; });
+  refused("a leg of no kind", "kind",
+          [&](auto &bad) { bad.model.legs[0].kind = static_cast<rammp::curb::LegKind>(7); });
+  const double none = nan_reading<double>();
+  refused("a wheel nowhere", "number", [&](auto &bad) { bad.legs[0].measured = Vec2d(0.0, none); });
+  refused("a robot nowhere", "number", [&](auto &bad) { bad.origin_z = none; });
+  refused("a curb of no height", "number",
+          [&](auto &bad) { bad.terrain.far_side.origin = Vec3d(0.0, 0.0, none); });
+  const auto too_long = [&](const char *what, bool up, const auto &damage) {
+    rammp::curb::PlannerInput bad = plan_on(plan_scenario("Square", up));
+    damage(bad);
+    const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(bad);
+    check(text("%s: %s", what, plan.summary), !plan.is_valid() && mentions(plan.summary, "long"));
+  };
+  refused("a curb in the next country", "away", [&](auto &bad) { bad.origin += Vec2d(-1e7, 0.0); });
+  too_long("a finish as far", true, [](auto &bad) { bad.tuning.finish_clearance = 1e6f; });
+  too_long("a clearance as large", false, [](auto &bad) { bad.tuning.drop_clearance = 1e9f; });
+  refused("no centre of mass", "number",
+          [&](auto &bad) { bad.model.center_of_mass = Vec3d(none, 0.0, 0.0); });
+}
+
+/// The robot measured where the plan's input has it, standing.
+static rammp::curb::ExecMeasure standing_measure(const rammp::curb::PlannerInput &in, double tick) {
+  rammp::curb::ExecMeasure m;
+  m.dt = tick;
+  m.origin_xy = in.origin;
+  m.origin_z = in.origin_z;
+  m.forward = in.heading;
+  m.attitude_deg = in.attitude_deg;
+  m.speed_valid = true;
+  m.frame = rammp::curb::chassis_frame_from(
+      Vec3d(in.heading.x(), in.heading.y(), 0.0), deg_to_rad(in.attitude_deg.x()),
+      deg_to_rad(in.attitude_deg.y()), Vec3d(in.origin.x(), in.origin.y(), in.origin_z), Vec3d{});
+  for (int i = 0; i < count(in.legs); ++i) {
+    rammp::curb::ExecLeg &leg = m.legs.emplace_back();
+    leg.valid = true;
+    leg.xz = in.legs[i].measured;
+    leg.lag_z = leg.xz.y();
+    leg.wheel_world = m.frame.to_world(Vec3d(leg.xz.x(), in.model.legs[i].y, leg.xz.y()));
+  }
+  return m;
+}
+
+TEST_CASE("Curb.Planner.FollowersDelayAsSet") {
+  // The executor reckons with the motors' followers as far behind their commands as they are set to
+  // run at the time (ExecMeasure), from its first tick and when that is changed on the way.
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(in);
+  if (!check("a plan", plan.is_valid())) {
+    return;
+  }
+  const double tick = 1.0 / 60.0;
+  rammp::curb::ExecMeasure m = standing_measure(in, tick);
+  const auto delay_after = [&](rammp::curb::Executor &executor, int ticks) {
+    rammp::curb::LevelState level;
+    rammp::curb::ExecCommand out;
+    for (int k = 0; k < ticks; ++k) {
+      executor.tick(m, level, out);
+    }
+    return executor.follow_delay_seconds();
+  };
+  for (const double intervals : {1.0, 3.0}) {
+    m.follow_delay_intervals = intervals;
+    rammp::curb::Executor executor;
+    std::string why;
+    if (!check(text("begun: %s", why), executor.begin(in, plan, m, why))) {
+      return;
+    }
+    check_equal(text("%.0f ticks behind", intervals), delay_after(executor, 30), intervals * tick,
+                1e-6);
+    m.follow_delay_intervals = 2.0;
+    check_equal("set to 2 on the way", delay_after(executor, 400), 2.0 * tick, 1e-3);
+  }
+}
+
+namespace {
+/// A part of a measurement that a sensor, or its driver, may give nothing for, and it so.
+struct Loss {
+  std::string what;
+  std::function<void(rammp::curb::ExecMeasure &)> lose;
+};
+std::vector<Loss> losses() {
+  using Measure = rammp::curb::ExecMeasure;
+  const double none = nan_reading<double>(), endless = infinite_reading<double>();
+  return {{"the pitch", [=](Measure &m) { m.attitude_deg = Vec2d(none, 0.0); }},
+          {"the roll", [=](Measure &m) { m.attitude_deg = Vec2d(0.0, endless); }},
+          {"the frame", [=](Measure &m) { m.frame.z = Vec3d(0.0, 0.0, none); }},
+          {"the speed", [=](Measure &m) { m.speed_cm_s = none; }},
+          {"a speed no robot has", [](Measure &m) { m.speed_cm_s = 1e9; }},
+          {"where it is", [=](Measure &m) { m.origin_xy = Vec2d(none, none); }},
+          {"a place miles away", [](Measure &m) { m.origin_xy -= Vec2d(1e8, 0.0); }},
+          {"how high it is", [=](Measure &m) { m.origin_z = none; }},
+          {"a height no robot is at", [](Measure &m) { m.origin_z = -1e9; }},
+          {"a wheel miles away", [](Measure &m) { m.legs[3].wheel_world += Vec3d(0.0, 1e8, 0.0); }},
+          {"every leg",
+           [=](Measure &m) {
+             for (rammp::curb::ExecLeg &leg : m.legs) {
+               leg.xz = Vec2d(none, none);
+               leg.wheel_world = Vec3d(none, none, none);
+             }
+           }},
+          {"a leg's lag", [=](Measure &m) { m.legs[2].lag_z = none; }},
+          {"a leg's hips", [=](Measure &m) { m.legs[2].hip_turn_per_cm_x = Vec2d(endless, none); }},
+          {"a leg's load",
+           [=](Measure &m) {
+             m.legs[0].load = true;
+             m.legs[0].load_n = none;
+           }},
+          {"the probes",
+           [=](Measure &m) {
+             for (rammp::curb::TerrainProbe &probe : m.probes) {
+               probe.z = none;
+             }
+           }},
+          {"how long the tick was", [=](Measure &m) { m.dt = none; }},
+          {"a tick that goes back", [](Measure &m) { m.dt = -1.0; }},
+          {"all of it", [=](Measure &m) {
+             m.dt = m.origin_z = m.speed_cm_s = none;
+             m.origin_xy = m.forward = m.attitude_deg = Vec2d(none, none);
+             m.frame.origin = m.frame.x = m.frame.y = m.frame.z = Vec3d(none, none, none);
+             for (rammp::curb::ExecLeg &leg : m.legs) {
+               leg.xz = Vec2d(none, none);
+               leg.wheel_world = Vec3d(none, none, none);
+               leg.lag_z = leg.lag_x = none;
+             }
+           }}};
+}
+/// Nothing that executor commands is none.
+bool commands_numbers(const rammp::curb::Executor &executor) {
+  bool all = is_finite(executor.get_diag().command) && is_finite(executor.get_base_command());
+  for (const rammp::curb::ExecWheel &wheel : executor.get_wheels()) {
+    all &= is_finite(wheel.cmd_z) && is_finite(wheel.cmd_x);
+  }
+  return all;
+}
+/// A wheel that carries the robot rolled this far (cm) into where none may stand.
+double rolled_into_window(const rammp::curb::CurbSchedule &plan,
+                          const rammp::curb::ExecDryRunResult &run) {
+  double most = -std::numeric_limits<double>::max();
+  for (int i = 0; i < count(plan.wheels); ++i) {
+    most = max(most, run.max_near_carry_past_edge_cm[i] - plan.wheels[i].d_up);
+  }
+  return most;
+}
+} // namespace
+
+TEST_CASE("Curb.Executor.ReadingsLostForGood") {
+  // A sensor that goes at any moment of a crossing: a fault, and a halt as safe as one with
+  // everything measured -- braked for the edge ahead of the wheels, nothing into the terrain,
+  // nothing commanded that is no number. (An attitude that was none once read as exactly the
+  // plan's, and a speed that was none as a place in the plan far past its end; and with the legs
+  // only held and the robot braked, wheels that carried it rolled over the edge.)
+  for (const std::pair<const char *, bool> &c :
+       {std::pair{"Square", true}, std::pair{"Square", false}, std::pair{"Oblique30", true}}) {
+    const rammp::curb::PlannerInput in = plan_on(plan_scenario(c.first, c.second));
+    const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(in);
+    const std::string where = text("%s %s", c.first, c.second ? "up" : "down");
+    if (!check(where + ": a plan", plan.is_valid())) {
+      continue;
+    }
+    rammp::curb::ExecDryRunOptions options;
+    options.dt = 1.0 / 60.0;
+    const rammp::curb::ExecDryRunResult clean = rammp::curb::exec_dry_run(in, plan, options);
+    check(where + ": crossed", clean.done);
+    int number = 0;
+    for (const Loss &loss : losses()) {
+      // (What the robot's place is made of at closer moments, and the others at some of their own.)
+      const bool place = loss.what == "the pitch" || loss.what == "where it is" ||
+                         loss.what == "every leg" || loss.what == "all of it";
+      const double every = place ? 0.1 : 0.7;
+      for (double from = 0.05 + 0.05 * ++number; from < clean.seconds - 0.2; from += every) {
+        bool numbers = true;
+        options.mismeasure = [&](rammp::curb::ExecMeasure &m, const rammp::curb::Executor &e,
+                                 double time) {
+          numbers &= commands_numbers(e);
+          if (time >= from) {
+            loss.lose(m);
+          }
+        };
+        const rammp::curb::ExecDryRunResult run = rammp::curb::exec_dry_run(in, plan, options);
+        const std::string what = text("%s, %s from %.2f s", where, loss.what, from);
+        check(what + ": only numbers commanded", numbers);
+        check(text("%s: a fault that says so (%s)", what, run.fault_why),
+              run.faulted && mentions(run.fault_why, "not measured") &&
+                  run.fault_at <= from + 0.15);
+        check(what + ": brought to rest", run.stopped && abs(run.final_speed_cm_s) < 2.0);
+        check(what + ": nothing into the terrain", run.into_terrain == 0);
+        check(text("%s: no wheel that carries over the edge (%.2f cm in)", what,
+                   rolled_into_window(plan, run)),
+              rolled_into_window(plan, run) < 0.05);
+        check(what + ": as far from tipping", run.min_margin_cm >= min(1.0, clean.min_margin_cm));
+      }
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.ReadingsLostAgainAndAgain") {
+  // A sensor that loses a reading every so often, all through a crossing: as clear of the curb as
+  // without, or a fault with the robot at rest. (Each reading lost once began every lift again from
+  // rest: they rose too slowly, and wheels went into the face, no fault said.)
+  for (const std::pair<const char *, bool> &c :
+       {std::pair{"Square", true}, std::pair{"Square", false}, std::pair{"Oblique30", true}}) {
+    const rammp::curb::PlannerInput in = plan_on(plan_scenario(c.first, c.second));
+    const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(in);
+    if (!check(text("%s: a plan", c.first), plan.is_valid())) {
+      continue;
+    }
+    rammp::curb::ExecDryRunOptions options;
+    for (const double hz : {30.0, 60.0, 120.0}) {
+      options.dt = 1.0 / hz;
+      options.mismeasure = nullptr;
+      const rammp::curb::ExecDryRunResult clean = rammp::curb::exec_dry_run(in, plan, options);
+      check(text("%s, %.0f Hz: crossed", c.first, hz), clean.done && clean.into_terrain == 0);
+      for (const Loss &loss : losses()) {
+        for (const int every : {2, 4, 12, 30}) {
+          int ticks = 0;
+          bool numbers = true;
+          options.mismeasure = [&](rammp::curb::ExecMeasure &m, const rammp::curb::Executor &e,
+                                   double) {
+            numbers &= commands_numbers(e);
+            if (++ticks % every == 0) {
+              loss.lose(m);
+            }
+          };
+          const rammp::curb::ExecDryRunResult run = rammp::curb::exec_dry_run(in, plan, options);
+          const std::string what = text(
+              "%s %s, %.0f Hz, %s one in %d (%s; %.2f cm clear, %.2f clean)", c.first,
+              c.second ? "up" : "down", hz, loss.what, every, run.done ? "crossed" : run.fault_why,
+              min(99.0, run.min_swing_clearance_cm), clean.min_swing_clearance_cm);
+          note(what);
+          check(what + ": only numbers commanded", numbers);
+          check(what + ": crossed, or a fault that says so",
+                run.done ||
+                    (run.faulted && run.stopped && mentions(run.fault_why, "not measured")));
+          check(what + ": nothing into the terrain", run.into_terrain == 0);
+          check(what + ": as clear of it",
+                run.min_swing_clearance_cm >= clean.min_swing_clearance_cm - 0.3);
+          check(what + ": no wheel that carries over the edge",
+                rolled_into_window(plan, run) < 0.05 + max(0.0, rolled_into_window(plan, clean)));
+          check(what + ": as far from tipping", run.min_margin_cm >= clean.min_margin_cm - 0.5);
+          check(what + (every <= 4 ? ": not one to cross by" : ": one in so many is ridden out"),
+                run.faulted == (every <= 4));
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.LostWhenBegunOrHalted") {
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(in);
+  if (!check("a plan", plan.is_valid())) {
+    return;
+  }
+  rammp::curb::ExecMeasure good = standing_measure(in, 1.0 / 60.0);
+  good.seat.valid = true;
+  good.seat.pivot = Vec2d(7.0, 40.0);
+  good.probes.push_back({});
+  good.probes.back().hit = true;
+  rammp::curb::Executor executor;
+  std::string why;
+  rammp::curb::LevelState level;
+  rammp::curb::ExecCommand out;
+  for (const Loss &loss : losses()) {
+    rammp::curb::ExecMeasure bad = good;
+    loss.lose(bad);
+    why.clear();
+    check(text("%s: not begun without it", loss.what),
+          !executor.begin(in, plan, bad, why) && mentions(why, "not measured"));
+  }
+  rammp::curb::ExecMeasure bad = good;
+  bad.attitude_deg = Vec2d(0.0, nan_reading<double>());
+  bad.seat.pivot = Vec2d(nan_reading<double>(), 40.0);
+  if (!check("begun", executor.begin(in, plan, good, why))) {
+    return;
+  }
+  executor.tick(bad, level, out);
+  check_equal("the seat lost at once: held where it stood", out.seat_x, 7.0, 0.2);
+  // One long tick without: not a fault yet.
+  bad.dt = 0.15;
+  executor.tick(bad, level, out);
+  check_not("a hitch, and nothing measured in it", executor.has_fault());
+  bad.dt = good.dt;
+  // A seat that is measured no longer is a sensor lost, and not a robot without a seat.
+  rammp::curb::ExecMeasure unseated = good;
+  unseated.seat = {};
+  for (int k = 0; k < 6; ++k) {
+    executor.tick(unseated, level, out);
+    check_equal("the seat not measured: held where it was sent", out.seat_x, 7.0, 0.5);
+  }
+  executor.tick(unseated, level, out);
+  check("and a fault", executor.is_safety_fault() && mentions(executor.get_fault_why(), "seat"));
+  if (!check("begun again", executor.begin(in, plan, good, why))) {
+    return;
+  }
+  // Halted by who runs it, the robot still rolling, and then the attitude gone: that is a fault too,
+  // and it is not at rest while its wheels turn.
+  for (int k = 0; k < 200; ++k) {
+    executor.tick(good, level, out);
+  }
+  executor.halt("asked to");
+  bad.speed_cm_s = 11.0;
+  for (int k = 0; k < 300; ++k) {
+    executor.tick(bad, level, out);
+  }
+  check("a fault, and the robot not at rest",
+        executor.is_safety_fault() && !executor.is_stopped() && out.drive_speed == 0.0);
+  bad.speed_cm_s = 0.0;
+  for (int k = 0; k < 300; ++k) {
+    executor.tick(bad, level, out);
+  }
+  check("then at rest", executor.is_stopped());
 }
 
 TEST_CASE("Curb.Planner.SteadyPath") {
-  // The planned chassis height takes nothing it gives back at once (Curb.height_steady_seconds).
+  // The planned chassis height takes nothing it gives back at once (Curb.HeightSteadySeconds).
   // First the levelling itself, on paths of 0.1 s samples and a 1 s window.
   auto steady = [](std::span<const double> path, double window, bool rises_kept = false) {
     std::vector<double> seconds, out;
@@ -2568,7 +2959,7 @@ TEST_CASE("Curb.Planner.LevelInAtRestWhenSlow") {
   // begins (Back: cm further from the curb than the test terrain's start,
   // negative nearer). Close to the curb its room is too short to level in on the way at
   // the floor speed: it levels in standing still instead, before it moves
-  // (Curb.level_in_at_rest_share); with the switch off it levels in on the
+  // (Curb.LevelInAtRestShare); with the switch off it levels in on the
   // way, as before. Further back it has the room, and levels in on the way
   // either way; rolling, never standing still. No plan a class worse.
   AnySetting *share = AnySetting::find("Curb.LevelInAtRestShare");
@@ -3516,7 +3907,7 @@ TEST_CASE("Curb.Executor.TerrainOff2cm") {
   // it, its bias takes it up (lifted wheels carried that much higher over a higher one), and the
   // crossing is made, up and down -- no fault. Off by 2 cm (terrain_mismatch_cm), seen only once
   // the front wheels have begun to cross -- too late to re-plan -- more than a bias takes up: a
-  // clean fault, naming it. Planned as the floor alone picks (Curb.planted_walk_floor_share 1,
+  // clean fault, naming it. Planned as the floor alone picks (Curb.PlantedWalkFloorShare 1,
   // Curb.WalkEarly 0, Curb.ChoreographyRearDuringLift 0): a walk that keeps the centre wheels up
   // longer, or begun earlier, can have the traces see the far surface in time to re-plan, which is
   // not what this tests.
@@ -3665,7 +4056,7 @@ TEST_CASE("Curb.Executor.TracedTouchdown") {
 
 TEST_CASE("Curb.Executor.LoadTouchdown") {
   // The sidewalk 1 cm higher than planned and no traces to say so: a wheel set down on it stands on
-  // it 1 cm early. By default its leg's load says so (Curb.load_touch_n); without that, or on a
+  // it 1 cm early. By default its leg's load says so (Curb.LoadTouchN); without that, or on a
   // robot that does not read its legs' loads, it is down only once its leg has stopped.
   const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
   const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
@@ -4503,7 +4894,7 @@ TEST_CASE("Curb.Planner.EasedLiftsWaitForTheSeat") {
 }
 
 TEST_CASE("Curb.Planner.WorkBudget") {
-  // Curb.plan_work_budget: once no plan is level at its own speeds, a grid whose work passes the
+  // Curb.PlanWorkBudget: once no plan is level at its own speeds, a grid whose work passes the
   // budget gives up and the crossing is refused, saying so; a level plan is never given up for it.
   AnySetting *budget = AnySetting::find("Curb.PlanWorkBudget");
   if (!check_there("Curb.PlanWorkBudget", budget)) {
@@ -4542,7 +4933,7 @@ TEST_CASE("Curb.Planner.WorkBudget") {
 }
 
 TEST_CASE("Curb.Planner.WorkBudgetKeepsPlanInHand") {
-  // Curb.plan_work_budget refuses a crossing no fallback search has found a plan for; it does not
+  // Curb.PlanWorkBudget refuses a crossing no fallback search has found a plan for; it does not
   // refuse one whose plan is in hand. A crossing with no level plan and a tilted one, whose slowed
   // second search for a lesser tilt runs after the tilted plan is found: with the budget just under
   // the work the crossing takes unbudgeted -- past the work the tilted plan was found at -- the
@@ -4550,7 +4941,7 @@ TEST_CASE("Curb.Planner.WorkBudgetKeepsPlanInHand") {
   // budget far under the work that finds the plan still refuses; a budget over the crossing's work
   // changes nothing.
   //
-  // One grid planned one evaluation at a time (Curb.AnchorGrid 1, Curb.plan_forks 1), so that the
+  // One grid planned one evaluation at a time (Curb.AnchorGrid 1, Curb.PlanForks 1), so that the
   // work is one count, the same every run, and nothing but the budget can stop the planner.
   AnySetting *budget = AnySetting::find("Curb.PlanWorkBudget");
   if (!check_there("Curb.PlanWorkBudget", budget)) {
@@ -4567,7 +4958,7 @@ TEST_CASE("Curb.Planner.WorkBudgetKeepsPlanInHand") {
   SettingFor one_grid("Curb.AnchorGrid", 1);
   SettingFor slowed_pass("Curb.SlowBeforeTilt", 1);
 
-  // The road rising into the curb (Curb.dry_run.RoadRisesTilted): no
+  // The road rising into the curb (Curb.DryRun.RoadRisesTilted): no
   // plan is level, the least tilt plans.
   rammp::curb::PlannerInput in = plan_on(plan_scenario("RoadRises", true));
   in.tuning.max_planned_tilt_deg = 6.0f;
@@ -4943,7 +5334,7 @@ TEST_CASE("Curb.Planner.ChoreographyUp") {
 }
 
 TEST_CASE("Curb.Planner.CentreGroundHold") {
-  // Up a curb with the hand-off and Curb.centre_ground_hold_cm, a seated robot's centre wheel, once
+  // Up a curb with the hand-off and Curb.CentreGroundHoldCm, a seated robot's centre wheel, once
   // it carries on the far level, stands still on the ground until the last rear corner has landed
   // there: it never walks aft faster than the travel, stands at least as far aft as without the
   // hold, and the plan verifies and crosses in the dry run. Off (0), no plan is held.
@@ -5383,7 +5774,7 @@ TEST_CASE("Curb.Executor.FinishInPlace") {
 }
 
 TEST_CASE("Curb.Planner.ForksPlanTheSame") {
-  // Curb.plan_forks: the candidate plans made at once, side by side, on forks of the planner, are
+  // Curb.PlanForks: the candidate plans made at once, side by side, on forks of the planner, are
   // taken in the order one at a time takes them -- the plan is the same, sample for sample, level
   // or tilted, where no work budget decides (these crossings: far inside them). The work counted
   // differs, and is logged.
@@ -5428,6 +5819,48 @@ TEST_CASE("Curb.Planner.ForksPlanTheSame") {
                             rammp::curb::plan_class_name(one.plan_class), one.v_floor,
                             static_cast<long long>(one.plan_work),
                             static_cast<long long>(side.plan_work)),
+                differ, 0);
+  }
+}
+
+TEST_CASE("Curb.Planner.OnThreadsTheSame") {
+  // A plan made on threads of the program's (rammp::Threads), several at once and each doing its
+  // own work side by side, is the one made in turn on one thread: level, tilted and refused.
+  const std::pair<const char *, bool> cases[] = {
+      {"Square", true}, {"RoadFalls", true}, {"StreetGrade", false}, {"Oblique30", true}};
+  std::vector<rammp::curb::PlannerInput> inputs;
+  std::vector<rammp::curb::CurbSchedule> alone;
+  for (const auto &[id, up] : cases) {
+    inputs.push_back(plan_on(plan_scenario(id, up)));
+    alone.push_back(rammp::curb::plan_crossing(inputs.back()));
+  }
+  rammp::Threads threads(3);
+  rammp::Workers::use(&threads);
+  const OnExit back([] { rammp::Workers::use(nullptr); });
+  std::vector<rammp::curb::PlanTask> tasks(inputs.size());
+  for (int i = 0; i < count(inputs); ++i) {
+    tasks[i].launch(inputs[i]);
+  }
+  for (int i = 0; i < count(inputs); ++i) {
+    const std::string what = text("%s %s", cases[i].first, cases[i].second ? "up" : "down");
+    rammp::curb::CurbSchedule made;
+    tasks[i].wait();
+    check(what + ": made", tasks[i].take(made));
+    const rammp::curb::CurbSchedule &one = alone[i];
+    check_equal(what + ": the class", std::string(rammp::curb::plan_class_name(made.plan_class)),
+                std::string(rammp::curb::plan_class_name(one.plan_class)));
+    int differ = abs(count(made.samples) - count(one.samples));
+    for (int k = 0; k < min(count(made.samples), count(one.samples)); ++k) {
+      const rammp::curb::ScheduleSample &a = one.samples[k];
+      const rammp::curb::ScheduleSample &b = made.samples[k];
+      differ += a.v != b.v || a.b != b.b || a.pitch_deg != b.pitch_deg ||
+                        a.roll_deg != b.roll_deg || a.x[0] != b.x[0] || a.x[1] != b.x[1] ||
+                        a.seat_x != b.seat_x || a.airborne_mask != b.airborne_mask
+                    ? 1
+                    : 0;
+    }
+    check_equal(text("%s: samples that differ (%s, floor %.1f)", what,
+                     rammp::curb::plan_class_name(one.plan_class), one.v_floor),
                 differ, 0);
   }
 }
@@ -5680,7 +6113,7 @@ TEST_CASE("Curb.Planner.TheShapedWalkLeavesAPlannedStopsReposeToTheStop") {
 // refusal at the rider's height put out); a fallback planned and put out where the rider's height
 // plans; a refusal at both heights that loses the crossing height's own reason or plans anything;
 // the fallback's plan not said to be one, or not why; the height and reach a plan holds the seat at
-// not said; the sequential fallback (Curb.plan_forks 1) other than the forked one; and a plan made
+// not said; the sequential fallback (Curb.PlanForks 1) other than the forked one; and a plan made
 // under min_stability_margin or past max_planned_tilt_deg (what lets a made plan stand at its
 // height).
 TEST_CASE("Curb.Planner.SeatFallsBackToTheCrossingHeight") {

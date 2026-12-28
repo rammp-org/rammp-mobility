@@ -122,11 +122,15 @@ if (!plan.is_valid()) {
 }
 
 curb::Executor executor;
-executor.begin(in, plan, measure(), why);
-while (executor.is_running()) { // each tick, with how long it was in the measure
-  executor.tick(measure(), attitude_loop, command);
+if (!executor.begin(in, plan, measure(), why)) {
+  refuse(why);
+}
+while (executor.get_phase() != curb::ExecPhase::DONE && !executor.is_stopped()) {
+  executor.tick(measure(), attitude_loop, command); // how long the tick was is in the measure
   carry_out(command);
 }
+executor.end(); // across, or at rest where get_fault_why() says why
+// (How long to wait for either is the program's to limit: a halted leg may never get where it was sent.)
 ```
 
 [`example/curb`](example/curb/curb_example.cpp) is a whole program: a made-up
@@ -145,11 +149,20 @@ crossed in 7.7 s: at least 3.3 cm from tipping, at most 0.6 deg off level, 0 sto
 
 - **The planner is pure**: the same input gives the same plan, on any number of
   threads. It takes tenths of a second to seconds on a PC and allocates as it
-  goes; `curb::PlanTask` makes a plan in the background. It computes in `double`
+  goes; `curb::PlanTask` makes a plan in the background, where the program has
+  workers for that (below). It computes in `double`
   always, so it is for a computer and not for a microcontroller.
 - **The executor decides by what is measured**, not by time: a wheel is lifted
   once the robot stands without it, the robot waits for a wheel that is late, and
   what cannot be made good ends in a fault with the robot at rest.
+- **A reading lost is ridden out, a sensor lost is not**: what comes as no number,
+  or as one no robot has, is made up for 0.1 s from what was measured last and
+  commanded since; then the executor faults and halts. It does the same for a
+  sensor that keeps losing them (at 60 Hz: more than one in ten).
+- **What makes no sense is refused**: `curb::problem(in)` says what is wrong with
+  an input whose lists do not go together or whose numbers are none (one read
+  from a damaged file), and `plan_crossing` refuses it with that. Beyond that the
+  caller's lists are taken at their word, as `std::vector` does.
 - **Lengths are cm and times s**, and world and chassis are as for the levelling:
   x forward, z up.
 
@@ -160,7 +173,8 @@ Two things a program sets once, at its beginning:
 #include "rammp_support/threads.hpp"
 
 rammp::Threads workers;         // or the engine's own, behind rammp::Workers
-rammp::Workers::use(&workers);  // without it the planner works in turn, on the caller's thread
+rammp::Workers::use(&workers);  // without it a plan is made in turn, on the caller's thread --
+                                // a PlanTask's too, when it is first asked whether it is done
 
 // Rules that are being tried are settings, by name; what describes a robot is in its tuning.
 for (rammp::AnySetting *s = rammp::AnySetting::first(); s; s = s->next()) {
@@ -168,6 +182,10 @@ for (rammp::AnySetting *s = rammp::AnySetting::first(); s; s = s->next()) {
 }
 rammp::AnySetting::find("Curb.PlanWorkBudget")->set_number(300000);
 ```
+
+A setting is there in a program that uses the part it belongs to, from `main()`
+on (`find` gives a null pointer for one that is not): so no plan while the
+program's own global objects are still being made.
 
 ## Building and testing on a PC
 

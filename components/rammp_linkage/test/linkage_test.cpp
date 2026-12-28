@@ -162,6 +162,15 @@ TEST_CASE("Kinematics.FourBar.HeightRoundTrips") {
   }
 }
 
+TEST_CASE("Kinematics.FourBar.NoHeightIsNotReached") {
+  // Catches: a height that is no number found reachable, at an end of the crank's range.
+  bool reachable = true;
+  float wheel_x = 0.0f;
+  rammp::linkage::solve_crank_for_height(make_parallelogram_leg(), nan_reading<float>(), reachable,
+                                         wheel_x);
+  check("not reachable", !reachable && is_finite(wheel_x));
+}
+
 TEST_CASE("Kinematics.FourBar.RangeIsTheSweep") {
   // The height range is what the crank actually sweeps over crank_range, not
   // what its two ends reach.

@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,20 @@ TEST_CASE("Support.Setting.ReadAndSet") {
   check_equal("without its fraction", setting_count.get(), 7);
   count->reset();
   check_equal("back to what it was made with", setting_count.get(), 3);
+  for (const int large : {20000001, 2147483647, -2147483647 - 1}) {
+    count->set_number(large);
+    check("a large one as it is", setting_count.get() == large && count->number() == large);
+  }
+  count->set_number(1e300);
+  check_equal("the most there is", setting_count.get(), 2147483647);
+  count->set_number(-1e300);
+  check_equal("and the least", setting_count.get(), -2147483647 - 1);
+  count->reset();
+  count->set_number(nan_reading<double>());
+  setting_share.set(nan_reading<float>());
+  check("what is no number changes nothing",
+        setting_count.get() == 3 && setting_share.get() == 0.25f);
+  count->reset();
   check("none of another name", AnySetting::find("Test.Counts") == nullptr);
   check("nor of a part of one", AnySetting::find("Test.Coun") == nullptr);
   int found = 0;
@@ -108,6 +124,37 @@ TEST_CASE("Support.Workers.InTurn") {
     const Task<int> dropped = Task<int>::start([&] { return ++ran; });
   }
   check_equal("and not at all when it never is", ran, 1);
+  const Task<int> unwanted = Task<int>::start([&] { return ++ran; });
+  unwanted.drop();
+  unwanted.drop();
+  check("nor when it is not wanted", ran == 1 && unwanted.is_done());
+}
+
+TEST_CASE("Support.Workers.ThreadsDrop") {
+  // One thread, held up: what is behind it is dropped without being begun; what has been begun is
+  // waited for.
+  Threads threads(1);
+  Workers::use(&threads);
+  const OnExit back([] { Workers::use(nullptr); });
+  std::atomic<bool> begun{false}, go{false}, ended{false};
+  std::atomic<int> ran{0};
+  const Task<int> first = Task<int>::start([&] {
+    begun = true;
+    while (!go) {
+      std::this_thread::yield();
+    }
+    ended = true;
+    return ++ran;
+  });
+  while (!begun) {
+    std::this_thread::yield();
+  }
+  const Task<int> second = Task<int>::start([&] { return ++ran; });
+  second.drop();
+  check("not begun", ran == 0 && second.is_done());
+  go = true;
+  first.drop();
+  check("begun: waited for", ended && ran == 1);
 }
 
 TEST_CASE("Support.Workers.Threads") {
@@ -199,4 +246,9 @@ TEST_CASE("Support.Lists") {
   const double bytes[2] = {1.0, 2.0};
   check("a hash tells the order",
         hash64(bytes, 16) != hash64(bytes + 1, 8) && hash64(bytes, 8) != hash64(bytes, 8, 1));
+  check("one of nothing", hash64(nullptr, 0) == hash64(bytes, 0));
+  std::vector<std::unique_ptr<int>> own, more;
+  more.push_back(std::make_unique<int>(4));
+  append(own, std::move(more));
+  check("what cannot be copied goes after the others", count(own) == 1 && *own[0] == 4);
 }

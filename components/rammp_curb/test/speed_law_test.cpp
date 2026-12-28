@@ -890,6 +890,22 @@ TEST_CASE("Curb.SpeedLaw.CarrierLink") {
               off_seeded, off_unseeded));
     check("with the stream's cadence: with the motor's own follower", off_seeded < 0.01);
     check("without: a good way off it", off_unseeded > 0.02 && off_unseeded > 3.0 * off_seeded);
+    // The motors' followers set to run further behind, their copies along: with them still.
+    cadence.delay_intervals = 1.6;
+    motor.set_delay(1.6, 0.0);
+    const double was = t - motor.setpoint;
+    for (int k = 0; k < 60; ++k) {
+      t += step;
+      run_motor(t);
+      cadence.note(step);
+      cadence.advance(step);
+      last = t;
+      motor.command(t, t);
+      seeded.follow_motors(t, step, Vec2d(t, -0.5 * t), Vec2d(0.0, 0.0), Vec2d(max_rate, max_rate),
+                           Vec2d(max_accel, max_accel), now_s, next_s, &cadence);
+    }
+    check("the motor's follower further behind", t - motor.setpoint > was + 0.4 * step);
+    check_equal("its copy as far", now_s.x(), motor.setpoint, 0.01);
   }
 
   // A 5-bar (made-up, its hips either side of the wheel), by the same kinematics

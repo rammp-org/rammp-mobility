@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bit>
+#include <cstdint>
 #include <doctest/doctest.h>
 
 #include <cmath>
@@ -84,6 +86,29 @@ template <typename A, typename B>
 bool check_equal(const std::string &what, const A &actual, const B &expected,
                  const Where &at = Where::current()) {
   return report(what, actual == expected, at);
+}
+
+/// The value, which the compiler cannot reckon with beforehand.
+template <typename T> T at_run_time(const T &value) {
+  const volatile T &read = value;
+  return read;
+}
+
+/// Not a number, and past the largest, as a sensor's driver may leave them in memory. (Made of
+/// their bits: with fast math std::numeric_limits' own is nothing at all to Clang 19 and later.)
+template <typename T> T nan_reading() {
+  if constexpr (sizeof(T) == 4) {
+    return std::bit_cast<T>(at_run_time(std::uint32_t{0x7fc00000u}));
+  } else {
+    return std::bit_cast<T>(at_run_time(std::uint64_t{0x7ff8000000000000u}));
+  }
+}
+template <typename T> T infinite_reading() {
+  if constexpr (sizeof(T) == 4) {
+    return std::bit_cast<T>(at_run_time(std::uint32_t{0x7f800000u}));
+  } else {
+    return std::bit_cast<T>(at_run_time(std::uint64_t{0x7ff0000000000000u}));
+  }
 }
 
 /// @brief What a run measured, for whoever tunes the law: shown with

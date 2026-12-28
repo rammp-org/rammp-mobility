@@ -250,7 +250,7 @@ TEST_CASE("Curb.Seat.PitchRef") {
 // the wrong sign for the motor's sense (the rider's own setting then read 2 trims off), and a retry
 // after a stopped crossing no longer finding the seat as that crossing left it because a trim was
 // folded on top. Whether a controller calls them, and with what, is not
-// reached from here: that is Ramms.level.ASSIST.CrossingTakesTheSeatWithItsTrim.
+// reached from here: that is its own to test.
 TEST_CASE("Curb.Seat.TiltLessTrim") {
   for (const float sign : {-1.0f, 1.0f}) {
     SeatSpec seat = make_seat();
