@@ -1,13 +1,14 @@
 // A curb crossing planned, and carried out by the executor on a robot that follows its commands with
 // a lag: a made-up robot with a 4-bar leg at each corner and a 5-bar leg between them on each side.
 //
-//   curb_example [step in cm, 10 by default; negative: down]
+//   curb_example [step in cm, 10 by default; negative: down] [the planner, per-wheel by default]
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/executor.hpp"
 #include "rammp_curb/planner.hpp"
 #include "rammp_curb/robot_model.hpp"
@@ -75,6 +76,14 @@ linkage::FiveBarSpec centre_linkage() {
 
 int main(int argc, char **argv) {
   const double step = argc > 1 ? std::atof(argv[1]) : 10.0;
+  const curb::CurbPlanner *planner = curb::CurbPlanner::find(argc > 2 ? argv[2] : "per-wheel");
+  if (!planner) {
+    std::printf("no planner %s; there are\n", argv[2]);
+    for (const curb::CurbPlanner *p = curb::CurbPlanner::first(); p; p = p->next()) {
+      std::printf("  %-10s %s\n", std::string(p->name()).c_str(), std::string(p->help()).c_str());
+    }
+    return 2;
+  }
 
   // The planner's work, side by side on the computer's threads. (Without this: in turn, here.)
   rammp::Threads workers;
@@ -144,7 +153,7 @@ int main(int argc, char **argv) {
   ground.far_depth_cm = 300.0f;
 
   // The plan: which wheel is up where, and how fast it can roll. The same input gives the same plan.
-  const curb::CurbSchedule plan = curb::plan_crossing(in);
+  const curb::CurbSchedule plan = planner->plan(in);
   std::printf("%s\n", plan.summary.c_str());
   for (const std::string &line : plan.lines) {
     std::printf("  %s\n", line.c_str());
@@ -155,7 +164,9 @@ int main(int argc, char **argv) {
 
   // Carried out: curb::Executor, 60 times a second, from what is measured then. Here that is of a
   // robot that is only its commands with a lag; on a real one see Executor::begin and tick.
-  const curb::ExecDryRunResult ran = curb::exec_dry_run(in, plan);
+  curb::ExecDryRunOptions options;
+  options.planner = planner; // (for the re-plans it asks for on the way)
+  const curb::ExecDryRunResult ran = curb::exec_dry_run(in, plan, options);
   std::printf("%s in %.1f s: at least %.1f cm from tipping, at most %.1f deg off level, %d stops\n",
               ran.done ? "crossed" : "not crossed", ran.seconds, ran.min_margin_cm,
               ran.max_tilt_deg, ran.stops);

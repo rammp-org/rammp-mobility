@@ -53,7 +53,7 @@ jobs:
       - name: Test (but for the planner's own, minutes each so; the example plans and crosses)
         run: |
           ctest --test-dir build --output-on-failure -j 4 -E rammp_curb_sim_tests
-          build/test/rammp_curb_sim_tests -tc="Curb.Planner.DamagedInputRefused,Curb.Executor.LostWhenBegunOrHalted"
+          build/test/rammp_curb_sim_tests -tc="Curb.Planner.DamagedInputRefused,Curb.Executor.LostWhenBegunOrHalted,Curb.CurbPlanner.WhatIsWrongIsRefused,Curb.CurbPlanner.SteadyOfAnyStart"
 
   threads:
     name: Thread sanitizer
@@ -70,4 +70,4 @@ jobs:
         run: |
           sudo sysctl vm.mmap_rnd_bits=28 # or its runtime may find no room for its own memory
           build/test/rammp_support_tests
-          build/test/rammp_curb_sim_tests -tc="Curb.Planner.OnThreadsTheSame,Curb.Planner.PlanInStep"
+          build/test/rammp_curb_sim_tests -tc="Curb.Planner.OnThreadsTheSame,Curb.Planner.PlanInStep,Curb.CurbPlanner.FromManyThreads"
