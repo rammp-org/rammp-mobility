@@ -1,26 +1,29 @@
 # rammp-mobility
 
 What a RAMMP base does besides driving, as portable C++ on
-[espp](https://github.com/esp-cpp/espp): the same source runs in a simulator
-(Unreal, or hundreds of headless MuJoCo robots), on a Linux computer on the
-chair, and on a microcontroller. No I/O, no allocation, no exceptions, no
-engine: a caller hands in what it measured and carries out what comes back.
+[espp](https://github.com/esp-cpp/espp): keeping itself level, and crossing a
+curb. The same source runs in a simulator (Unreal, or hundreds of headless
+MuJoCo robots) and on a computer on the chair; the levelling also on a
+microcontroller, where it allocates nothing. No I/O, no exceptions, no engine:
+a caller hands in what it measured and carries out what comes back.
 
-It starts with self-levelling. Curb traversal comes next. Driving from a stick
-is [rammp-drive](https://github.com/rammp-org/rammp-drive).
+Driving from a stick is [rammp-drive](https://github.com/rammp-org/rammp-drive).
 
 ```mermaid
 flowchart LR
   subgraph shell["The caller: Unreal, a parallel simulation, the chair"]
-    sense["measures:<br/>attitude, legs, speed"]
-    act["carries out:<br/>leg offsets, seat trim,<br/>speed scale"]
+    sense["measures:<br/>attitude, legs, speed,<br/>the ground ahead"]
+    act["carries out:<br/>leg heights, seat,<br/>speed"]
   end
   subgraph lib["rammp-mobility"]
-    level["rammp::level::Law::step"]
+    level["level::Law::step"]
+    subgraph crossing["a curb"]
+      fit["curb::fit_terrain"] -- Terrain --> plan["curb::plan_crossing"] -- CurbSchedule --> exec["curb::Executor::tick"]
+    end
   end
   sense -- Inputs --> level -- Outputs --> act
-  tuning["Tuning"] --> level
-  state["LawState, the caller keeps it"] <--> level
+  sense -- "heights traced" --> fit
+  sense -- ExecMeasure --> exec -- ExecCommand --> act
 ```
 
 ## Components
@@ -31,10 +34,14 @@ flowchart LR
 | `rammp_level` | the self-levelling law. It keeps the base level over sloping ground with a rigid plane of height offsets over the levelled legs, within their travel and speed, with the seat covering what the legs cannot, and asks the drive to slow down where the legs would fall behind. | `rammp_math` |
 | `rammp_motion` | a setpoint that follows its commands no faster than an actuator can. | `rammp_math` |
 | `rammp_level_sim` | a made-up robot on made-up ground (slopes, ramps, crests, knocks, late and noisy sensors) that the law is run against, for tests. | `rammp_level`, `rammp_motion` |
+| `rammp_linkage` | where a leg's wheel is for its motors' angles, and back: the 4-bar crank-rocker and the parallel 5-bar. | `rammp_math`, `rammp_support` |
+| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, and the executor that carries it out against what is measured; with them the robot's model (its centre of mass and how far it is from tipping), a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
+| `rammp_curb_sim` | a plan followed step by step on its own, for tests: is every wheel clear, does the robot stand. | `rammp_curb` |
+| `rammp_support` | what the others are written with: settings that are changed by name while the program runs, work done side by side by whatever the program has for it, a vector that starts without allocating, text, scopes. | |
 
 Each is an ESP-IDF component too.
 
-## Using the levelling law
+## Keeping level
 
 ```cpp
 #include "rammp_level/law.hpp"
@@ -94,12 +101,98 @@ What the caller has to see to, because the law cannot:
 - the legs: at most eight, and at most eight points under the chassis. With more
   the law stays off.
 
+## Crossing a curb
+
+```cpp
+#include "rammp_curb/executor.hpp"
+#include "rammp_curb/planner.hpp"
+using namespace rammp;
+
+// The robot: its legs (linkage::FourBarSpec, linkage::FiveBarSpec), its masses, its limits.
+curb::PlannerInput in;
+in.tuning = tuning;
+if (!curb::build_robot_model(legs, tuning, zero_poses, in.model, why)) { ... }
+in.legs = how_it_stands();    // each wheel where it is measured
+in.terrain = curb_ahead();    // curb::fit_terrain, from heights traced ahead
+in.origin = ..., in.heading = ..., in.attitude_deg = ..., in.entry_speed_cm_s = ...;
+
+const curb::CurbSchedule plan = curb::plan_crossing(in);
+if (!plan.is_valid()) {
+  refuse(plan.summary); // why
+}
+
+curb::Executor executor;
+if (!executor.begin(in, plan, measure(), why)) {
+  refuse(why);
+}
+while (executor.get_phase() != curb::ExecPhase::DONE && !executor.is_stopped()) {
+  executor.tick(measure(), attitude_loop, command); // how long the tick was is in the measure
+  carry_out(command);
+}
+executor.end(); // across, or at rest where get_fault_why() says why
+// (How long to wait for either is the program's to limit: a halted leg may never get where it was sent.)
+```
+
+[`example/curb`](example/curb/curb_example.cpp) is a whole program: a made-up
+robot of 90 kg, a 10 cm curb it meets 10 degrees off square, the plan, and the
+executor run on it.
+
+```
+$ build/test/curb_example 10
+per-wheel plan: level; floor 24.6 cm/s, margin 3.24 cm, corridor 9.00 cm, ... crossing 5.1 s; planned in 678.6 ms
+     39.5  lift   front_right  (clear by 58.0, 0.53 s ahead) ...
+     48.9  lift   front_left   (clear by 68.0, 0.55 s ahead) ...
+     77.0  land   front_right  (past 6.5 cm; down 0.35 s later, at 85.8) ...
+     ...
+crossed in 7.7 s: at least 3.3 cm from tipping, at most 0.6 deg off level, 0 stops
+```
+
+- **The planner is pure**: the same input gives the same plan, on any number of
+  threads. It takes tenths of a second to seconds on a PC and allocates as it
+  goes; `curb::PlanTask` makes a plan in the background, where the program has
+  workers for that (below). It computes in `double`
+  always, so it is for a computer and not for a microcontroller.
+- **The executor decides by what is measured**, not by time: a wheel is lifted
+  once the robot stands without it, the robot waits for a wheel that is late, and
+  what cannot be made good ends in a fault with the robot at rest.
+- **A reading lost is ridden out, a sensor lost is not**: what comes as no number,
+  or as one no robot has, is made up for 0.1 s from what was measured last and
+  commanded since; then the executor faults and halts. It does the same for a
+  sensor that keeps losing them (at 60 Hz: more than one in ten).
+- **What makes no sense is refused**: `curb::problem(in)` says what is wrong with
+  an input whose lists do not go together or whose numbers are none (one read
+  from a damaged file), and `plan_crossing` refuses it with that. Beyond that the
+  caller's lists are taken at their word, as `std::vector` does.
+- **Lengths are cm and times s**, and world and chassis are as for the levelling:
+  x forward, z up.
+
+Two things a program sets once, at its beginning:
+
+```cpp
+#include "rammp_support/setting.hpp"
+#include "rammp_support/threads.hpp"
+
+rammp::Threads workers;         // or the engine's own, behind rammp::Workers
+rammp::Workers::use(&workers);  // without it a plan is made in turn, on the caller's thread --
+                                // a PlanTask's too, when it is first asked whether it is done
+
+// Rules that are being tried are settings, by name; what describes a robot is in its tuning.
+for (rammp::AnySetting *s = rammp::AnySetting::first(); s; s = s->next()) {
+  std::cout << s->name() << " = " << s->number() << "\n"; // Curb.PreferFloor = 1.3 ...
+}
+rammp::AnySetting::find("Curb.PlanWorkBudget")->set_number(300000);
+```
+
+A setting is there in a program that uses the part it belongs to, from `main()`
+on (`find` gives a null pointer for one that is not): so no plan while the
+program's own global objects are still being made.
+
 ## Building and testing on a PC
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure -j 8   # the planner's own take six minutes of one core
 ```
 
 espp's headers (v1.6.0) and doctest are fetched. To use an espp of your own,
@@ -113,7 +206,7 @@ From another CMake project:
 FetchContent_Declare(rammp_mobility
   GIT_REPOSITORY https://github.com/rammp-org/rammp-mobility.git GIT_TAG main)
 FetchContent_MakeAvailable(rammp_mobility)
-target_link_libraries(my_controller PRIVATE rammp::level)
+target_link_libraries(my_controller PRIVATE rammp::level rammp::curb)
 ```
 
 ## On a microcontroller: float
@@ -150,7 +243,7 @@ A step takes a little over 4 kB of stack on a 32-bit processor: give its task
 
 The code was written in and is used by
 [ramms-core](https://github.com/rammp-org/ramms-core), the Unreal side of the
-RAMMS simulator, which now carries a pinned copy of `rammp_level`. A change to
-the law is made and tested here, then taken over there.
+RAMMS simulator, which now carries a pinned copy of these components. A change to
+them is made and tested here, then taken over there.
 
 MIT licensed, see [LICENSE](LICENSE).

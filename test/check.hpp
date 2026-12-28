@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bit>
+#include <cstdint>
 #include <doctest/doctest.h>
 
 #include <cmath>
@@ -11,6 +13,8 @@
 
 #include "rammp_math/math.hpp"
 
+#include "rammp_support/text.hpp"
+
 /**
  * doctest's checks with what is expected said in words, before the value: the
  * tests of the control laws make most of their checks in loops, over many
@@ -21,11 +25,22 @@ namespace rammp::test {
 
 using Where = std::source_location;
 
+/// @brief The test case a check failed in last.
+inline const void *&failed_in() {
+  static const void *test = nullptr;
+  return test;
+}
+/// @brief A check of this test case has failed: what to print more for.
+inline bool failing() {
+  return failed_in() && failed_in() == doctest::getContextOptions()->currentTest;
+}
+
 inline bool report(const std::string &what, bool ok, const Where &at,
                    const std::string &found = {}) {
   if (ok) {
     CHECK_UNARY(ok); // counted
   } else {
+    failed_in() = doctest::getContextOptions()->currentTest;
     ADD_FAIL_CHECK_AT(at.file_name(), static_cast<int>(at.line()), what << found);
   }
   return ok;
@@ -73,6 +88,29 @@ bool check_equal(const std::string &what, const A &actual, const B &expected,
   return report(what, actual == expected, at);
 }
 
+/// The value, which the compiler cannot reckon with beforehand.
+template <typename T> T at_run_time(const T &value) {
+  const volatile T &read = value;
+  return read;
+}
+
+/// Not a number, and past the largest, as a sensor's driver may leave them in memory. (Made of
+/// their bits: with fast math std::numeric_limits' own is nothing at all to Clang 19 and later.)
+template <typename T> T nan_reading() {
+  if constexpr (sizeof(T) == 4) {
+    return std::bit_cast<T>(at_run_time(std::uint32_t{0x7fc00000u}));
+  } else {
+    return std::bit_cast<T>(at_run_time(std::uint64_t{0x7ff8000000000000u}));
+  }
+}
+template <typename T> T infinite_reading() {
+  if constexpr (sizeof(T) == 4) {
+    return std::bit_cast<T>(at_run_time(std::uint32_t{0x7f800000u}));
+  } else {
+    return std::bit_cast<T>(at_run_time(std::uint64_t{0x7ff0000000000000u}));
+  }
+}
+
 /// @brief What a run measured, for whoever tunes the law: shown with
 /// RAMMP_TEST_NOTES set.
 inline void note(const std::string &what) {
@@ -82,19 +120,6 @@ inline void note(const std::string &what) {
   }
 }
 
-inline const char *raw(const std::string &s) { return s.c_str(); }
-template <typename T>
-  requires std::is_arithmetic_v<T> || std::is_pointer_v<T>
-T raw(T value) {
-  return value;
-}
-
-/// @brief A string, printf's way.
-template <typename... Args> std::string text(const char *format, const Args &...args) {
-  const int size = std::snprintf(nullptr, 0, format, raw(args)...);
-  std::string out(static_cast<std::size_t>(size), '\0');
-  std::snprintf(out.data(), out.size() + 1, format, raw(args)...);
-  return out;
-}
+using rammp::text;
 
 } // namespace rammp::test

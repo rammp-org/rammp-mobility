@@ -1,6 +1,6 @@
 #include "rammp_level_sim/dry_run.hpp"
 
-#include "rammp_level_sim/random.hpp"
+#include "rammp_math/random.hpp"
 #include "rammp_motion/follower.hpp"
 
 namespace rammp::level::sim {

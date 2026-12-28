@@ -129,8 +129,7 @@ struct Toy {
     }
     in.legs = given_legs;
     in.points = given_points;
-    in.attitude_deg = number ? attitude() + reading_offset_deg
-                             : Vec2(std::numeric_limits<Real>::quiet_NaN(), 0.0);
+    in.attitude_deg = number ? attitude() + reading_offset_deg : Vec2(nan_reading<Real>(), 0.0);
     in.attitude_valid = readable;
     if (spoil_inputs) {
       spoil_inputs(in);
@@ -1710,8 +1709,8 @@ TEST_CASE("Level.Law.AxisLimitIsReachNotADivergence") {
 // offsets of that step would be neither rate-limited nor a plane).
 TEST_CASE("Level.Law.LegThatIsNotANumberHolds") {
 
-  const Real bad = std::numeric_limits<Real>::quiet_NaN();
-  const Real huge = std::numeric_limits<Real>::infinity();
+  const Real bad = nan_reading<Real>();
+  const Real huge = infinite_reading<Real>();
   const char *const names[8] = {"a leg's x",
                                 "a leg's y",
                                 "a leg's travel",
@@ -3012,8 +3011,8 @@ TEST_CASE("Level.Law.ABadNumberFromAnywhereNeverComesOut") {
          in.stance_pair_half_track_cm = bad_values;
        }},
   };
-  const Real nan = std::numeric_limits<Real>::quiet_NaN();
-  const Real infinite = std::numeric_limits<Real>::infinity();
+  const Real nan = nan_reading<Real>();
+  const Real infinite = infinite_reading<Real>();
   for (const Field &field : fields) {
     for (const Real bad : {nan, infinite, -infinite}) {
       for (const int steps : {1, 40}) {

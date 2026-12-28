@@ -25,14 +25,19 @@ jobs:
           # As Unreal compiles it.
           - { name: "Windows MSVC, fast math", os: windows-2022, args: -DRAMMP_MOBILITY_FAST_MATH=ON }
           - { name: "Linux Clang, fast math", os: ubuntu-24.04, args: -DCMAKE_CXX_COMPILER=clang++ -DRAMMP_MOBILITY_FAST_MATH=ON }
+          # A newer one takes fast math further: what is not a number is nothing at all to it.
+          - { name: "Linux Clang 20, fast math", os: ubuntu-24.04, apt: clang-20, args: -DCMAKE_CXX_COMPILER=clang++-20 -DRAMMP_MOBILITY_FAST_MATH=ON }
     steps:
       - uses: actions/checkout@v4
+      - if: matrix.apt
+        name: Install ${{ matrix.apt }}
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
       - name: Configure (espp's headers and doctest are fetched)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAMMP_MOBILITY_WERROR=ON ${{ matrix.args }}
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure -j 4
 
   sanitizers:
     name: Address and undefined behaviour sanitizers
@@ -45,5 +50,24 @@ jobs:
           -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
       - name: Build
         run: cmake --build build --parallel 4
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
+      - name: Test (but for the planner's own, minutes each so; the example plans and crosses)
+        run: |
+          ctest --test-dir build --output-on-failure -j 4 -E rammp_curb_sim_tests
+          build/test/rammp_curb_sim_tests -tc="Curb.Planner.DamagedInputRefused,Curb.Executor.LostWhenBegunOrHalted"
+
+  threads:
+    name: Thread sanitizer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=thread"
+      - name: Build
+        run: cmake --build build --parallel 4 --target rammp_support_tests rammp_curb_sim_tests
+      - name: Work done side by side, and plans made on threads
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28 # or its runtime may find no room for its own memory
+          build/test/rammp_support_tests
+          build/test/rammp_curb_sim_tests -tc="Curb.Planner.OnThreadsTheSame,Curb.Planner.PlanInStep"

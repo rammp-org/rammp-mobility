@@ -9,6 +9,10 @@
 #   cmake --build build && ctest --test-dir build --output-on-failure
 cmake_minimum_required(VERSION 3.24)
 if(TARGET rammp::level)
+  if(NOT TARGET rammp::curb)
+    message(WARNING "The rammp-mobility another part of the program has brought is one from before its curb "
+      "components, and is the one used: there is no rammp::curb.")
+  endif()
   return() # another part of the program has brought it already
 endif()
 project(rammp_mobility VERSION 0.1.0 LANGUAGES CXX)
@@ -30,6 +34,10 @@ add_subdirectory(components/rammp_math)
 add_subdirectory(components/rammp_motion)
 add_subdirectory(components/rammp_level)
 add_subdirectory(components/rammp_level_sim)
+add_subdirectory(components/rammp_support)
+add_subdirectory(components/rammp_linkage)
+add_subdirectory(components/rammp_curb)
+add_subdirectory(components/rammp_curb_sim)
 
 if(RAMMP_MOBILITY_BUILD_TESTS)
   enable_testing()
