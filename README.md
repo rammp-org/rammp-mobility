@@ -232,8 +232,8 @@ One written from nothing has `curb::PlanModel` to ask what a pose allows, and
 every planner needs: where a crossing starts, how long a wheel takes to lift and to land,
 a path through bands, and the rest of a schedule once its choices are made.
 
-**A plan is not taken on trust**, however a planner comes by it, a learned one too. `plan()`
-puts it to two tests, and refuses one that fails either, saying why:
+**A plan is not taken on trust**, however a planner comes by it: `per-wheel`'s search or a learned
+one. `plan()` puts it to two tests, and refuses one that fails either, saying why:
 
 - [`curb::check_plan`](components/rammp_curb/include/rammp_curb/check_plan.hpp) looks at the
   plan alone: every pose stands and reaches, no wheel is on the edge, each is up as it comes to
@@ -243,15 +243,6 @@ puts it to two tests, and refuses one that fails either, saying why:
   fault.
 
 What the robot then meets that the model did not have is the executor's to see, whoever planned.
-
-`per-wheel` is the exception: it holds its plans to its own checks as it searches, and is not
-put to these. They find something wrong with one or two in a hundred of its plans on random curbs
-with the default tuning, and with one in nine to one in four where the tuning is varied, the more
-widely the more: mostly a front or rear wheel's lift begun too late (the planner does not reckon
-how far such a wheel goes forward as it rises; the slower the drive, the more), or a seat too slow
-to be where the plan has it. The executor brakes for a late wheel, and mostly crosses all the
-same. `check_plan(in, plan)` and `rehearse_plan(in, plan)` say it of
-any plan.
 
 ## Watching a crossing
 

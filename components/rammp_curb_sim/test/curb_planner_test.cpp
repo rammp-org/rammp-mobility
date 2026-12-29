@@ -20,6 +20,7 @@
 #include "rammp_curb/plan_parts.hpp"
 #include "rammp_curb/plan_task.hpp"
 #include "rammp_curb_sim/dry_run.hpp"
+#include "rammp_support/setting.hpp"
 #include "rammp_support/text.hpp"
 #include "rammp_support/threads.hpp"
 
@@ -70,6 +71,40 @@ bool same_plan(const CurbSchedule &a, const CurbSchedule &b) {
            p.must_be_down_mask == q.must_be_down_mask;
   }
   return same;
+}
+
+/** The first sample with a wheel off the ground, and the last. */
+int first_up(const CurbSchedule &p) {
+  int k = 0;
+  while (p.samples[k].airborne_mask == 0) {
+    ++k;
+  }
+  return k;
+}
+int last_up(const CurbSchedule &p) {
+  int k = count(p.samples) - 1;
+  while (p.samples[k].airborne_mask == 0) {
+    --k;
+  }
+  return k;
+}
+/** Every sample from k on changed. */
+void from(CurbSchedule &p, int k, const std::function<void(ScheduleSample &)> &change) {
+  for (; k < count(p.samples); ++k) {
+    change(p.samples[k]);
+  }
+}
+PlannerInput with_seat(PlannerInput in, double speed) {
+  ModelSeat &seat = in.model.seat;
+  seat.has = true;
+  seat.zero_pivot = Vec2d(0.0, 30.0);
+  seat.mechanism_mass_kg = 5.0;
+  seat.payload_mass_kg = 40.0;
+  seat.payload_offset = Vec2d(0.0, 40.0);
+  seat.height_cm = 45.0;
+  seat.x_range = Vec2d(-20.0, 20.0);
+  seat.shift_speed_cm_s = speed;
+  return in;
 }
 
 /** A planner whose plans are what a test makes of them. */
@@ -167,6 +202,320 @@ TEST_CASE("Curb.CurbPlanner.PlansWithStopsAndSmoothingPass") {
     }
   }
   check(text("%d planned stops among them", stops), stops >= 4);
+}
+
+TEST_CASE("Curb.CurbPlanner.TestedPlan") {
+  // A plan either test finds something wrong with comes back a refusal that says what; any other as
+  // it is.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule good = plan_crossing(in);
+  REQUIRE(good.is_valid());
+  check("a good one as it is", same_plan(good, tested_plan(in, good)));
+  CurbSchedule late = good;
+  for (WheelPlan &w : late.wheels) {
+    w.s_lift_start = w.leg == kPlanFl ? w.s_clear - 1.0 : w.s_lift_start;
+  }
+  const CurbSchedule refused = tested_plan(in, late);
+  check("a late one refused", !refused.is_valid());
+  const PlanCheck found = check_plan(in, late);
+  check(text("saying so: %s", refused.summary),
+        !found.wrong.empty() && refused.summary.find(found.wrong.front()) != std::string::npos);
+  check("its work kept", refused.plan_work == good.plan_work);
+  check("and its lines, with what is wrong",
+        count(refused.lines) > count(good.lines) && refused.lines.back().starts_with("wrong: "));
+  const CurbSchedule again = tested_plan(in, refused);
+  check("a refusal as it is",
+        again.summary == refused.summary && count(again.lines) == count(refused.lines));
+}
+
+TEST_CASE("Curb.CurbPlanner.LeadOfALift") {
+  // How long a lift takes: longer with the chassis coming down on its leg meanwhile, and longer the
+  // slower the robot is driven where the leg takes the wheel forward as it rises.
+  const PlannerInput in = plan_on(plan_scenario("Oblique30", true));
+  const CurbSchedule plan = plan_crossing(in);
+  REQUIRE(plan.is_valid());
+  std::vector<double> x[2], b, v;
+  for (const ScheduleSample &s : plan.samples) {
+    x[0].push_back(s.x[0]);
+    x[1].push_back(s.x[1]);
+    b.push_back(s.b);
+    v.push_back(s.v_drive);
+  }
+  const PlanModel m(in);
+  const double ds = plan.sample_cm;
+  const PlanPaths paths{{x[0], x[1]}, b, true, ds};
+  int forward = 0;
+  for (const WheelPlan &w : plan.wheels) {
+    const WheelMove g = wheel_move(in, m, w.leg, w.d_up, w.d_down, paths);
+    auto lead = [&](const LiftWay &way) {
+      return lift_lead_seconds(g, way, g.speed_up, in.tuning, ds);
+    };
+    const std::string what = plan_leg_name[w.leg];
+    const double at = lead({30.0, 30.0});
+    // (A rise at 30 cm/s of a leg that has 10 cm/s of the chassis to take up as well.)
+    const double sinking = lead({30.0, 30.0, 10.0});
+    check(text("%s: %.2f s, and %.2f with the chassis coming down", what, at, sinking),
+          sinking > at + 0.1 * (g.z_top - g.z_plant) / 30.0);
+    const double slow = lead({3.0, 30.0});
+    if (g.goes_forward()) {
+      ++forward;
+      check(text("%s: %.2f s driven to the edge at 3 cm/s", what, slow), slow > at + 0.05);
+    } else {
+      check_equal(text("%s: driven slowly, no other", what), slow, at, 1e-9);
+    }
+    // The way of its own lift: no slower than the plan is anywhere on it, and the chassis' own.
+    const LiftWay way = lift_way(g, v, b, w.t_lift, 35.0, ds);
+    check(text("%s: comes to the edge at %.1f cm/s", what, way.to_window),
+          way.to_window > 0.0 && way.to_window <= v[g.k_up] + 1e-9);
+    check(text("%s: the chassis comes down at %.1f cm/s", what, way.sinking),
+          way.sinking >= 0.0 &&
+              way.sinking * w.t_lift >=
+                  b[clamp(round_to_int(w.s_lift_start / ds), 0, count(b) - 1)] - b[g.k_up] - 0.5);
+    std::vector<double> falling = b;
+    for (int k = 0; k < count(falling); ++k) {
+      falling[k] = 100.0 - 0.2 * k * ds;
+    }
+    const LiftWay down = lift_way(g, std::vector<double>(v.size(), 20.0), falling, 0.5, 20.0, ds);
+    check_equal(text("%s: a chassis coming down 0.2 cm a cm, at 20 cm/s", what), down.sinking, 4.0,
+                0.3);
+  }
+  check(text("%d wheels go forward as they rise", forward), forward > 0);
+}
+
+TEST_CASE("Curb.CurbPlanner.RisingOverAChassisComingDown") {
+  // A lift begun long before its window is at its height there, though the chassis comes down on its
+  // leg all the while: the leg is sent to where that will be a servo lag on.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  const CurbSchedule plan = plan_crossing(in);
+  REQUIRE(plan.is_valid());
+  const PlanModel m(in);
+  const double ds = plan.sample_cm;
+  std::vector<double> x[2], still, sinking, v;
+  for (const ScheduleSample &s : plan.samples) {
+    x[0].push_back(s.x[0]);
+    x[1].push_back(s.x[1]);
+    still.push_back(plan.samples[0].b);
+    sinking.push_back(plan.samples[0].b + 2.0 - 0.02 * s.s);
+    v.push_back(20.0);
+  }
+  for (const WheelPlan &w : plan.wheels) {
+    if (!m.is_centre(w.leg)) {
+      continue; // (Its window does not move with the chassis' height.)
+    }
+    double over[2] = {};
+    for (const bool sinks : {false, true}) {
+      const PlanPaths paths{{x[0], x[1]}, sinks ? sinking : still, true, ds};
+      const WheelMove g = wheel_move(in, m, w.leg, w.d_up, w.d_down, paths);
+      over[sinks] = rising(m, w.leg, g, w.d_up, g.k_up * ds - 30.0, g.speed_up, v, paths).over_edge;
+    }
+    check_equal(text("%s: as far over the edge", std::string(plan_leg_name[w.leg])), over[1],
+                over[0], 0.02);
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.EndsWithItsCentreWheelsHome") {
+  // A plan cut short as its last wheel takes its load, its centre wheels far from home, is not one;
+  // nor is one refused for a centre wheel too slow to get there.
+  const PlannerInput in = plan_on(plan_scenario("Square", true));
+  CurbSchedule cut = plan_crossing(in);
+  REQUIRE(cut.is_valid());
+  double last = 0.0;
+  for (const WheelPlan &w : cut.wheels) {
+    last = max(last, w.s_loaded);
+  }
+  const auto end = std::find_if(cut.samples.begin(), cut.samples.end(),
+                                [&](const ScheduleSample &s) { return s.s >= last + 1.0; });
+  cut.samples.erase(end, cut.samples.end());
+  const PlanModel m(in);
+  double off = 0.0;
+  for (int i = 0; i < m.num_legs(); ++i) {
+    if (m.is_centre(i)) {
+      off = cut.samples.back().x[m.side(i)] - in.legs[i].measured.x();
+    }
+  }
+  const PlanCheck found = check_plan(in, cut);
+  check(text("its centre wheels %+.1f cm from home: said (%s)", off,
+             found.wrong.empty() ? std::string("nothing") : found.wrong.front()),
+        abs(off) > 5.0 && std::any_of(found.wrong.begin(), found.wrong.end(), [](const auto &what) {
+          return what.find("it ends with the") != std::string::npos;
+        }));
+  PlannerInput slow = in;
+  slow.tuning.center_shift_speed = 4.0f;
+  const CurbSchedule plan = per_wheel_planner().plan(slow);
+  check(text("walked at 4 cm/s: planned (%s)", plan.summary), plan.is_valid());
+}
+
+TEST_CASE("Curb.CurbPlanner.RehearsedOnTheGroundItStandsOn") {
+  // What the robot measures of itself puts it over the ground it sees, or into it, or leaning on it:
+  // it stands on it all the same, and is not refused for it.
+  for (const bool up : {true, false}) {
+    const PlannerInput level = plan_on(plan_scenario("Square", up));
+    auto planned = [&](const PlannerInput &in, const char *what) {
+      const CurbSchedule plan = per_wheel_planner().plan(in);
+      check(text("%s, %s, %+.1f cm over the ground, leaning %.1f / %.1f deg: planned (%s)",
+                 std::string(up ? "up" : "down"), std::string(what), in.origin_z - level.origin_z,
+                 in.attitude_deg.x(), in.attitude_deg.y(), plan.summary),
+            plan.is_valid());
+    };
+    for (const double over : {-1.2, -0.7, 0.7, 1.0, 1.3}) {
+      PlannerInput in = level;
+      in.origin_z += over;
+      planned(in, "its height off");
+    }
+    for (const Vec2d &lean : {Vec2d(0.7, 0.0), Vec2d(-0.7, 0.0), Vec2d(0.0, 1.0)}) {
+      PlannerInput in = level;
+      in.attitude_deg = lean;
+      planned(in, "its lean off");
+    }
+    for (const double side : {-1.0, 1.0}) {
+      // Both, and one side's wheels further off than the executor takes up: they come within that as
+      // it is set down on the others.
+      PlannerInput in = level;
+      in.origin_z += 1.7;
+      in.attitude_deg = Vec2d(0.0, 1.4 * side);
+      planned(in, "both off");
+      // The others, nearly in a row, do not say how it leans: some millimetres between them would be
+      // eleven degrees.
+      in = level;
+      in.origin_z += 1.4;
+      in.attitude_deg = Vec2d(0.0, 1.4 * side);
+      for (int i = 0; i < count(in.legs); ++i) {
+        const bool centre = in.model.legs[i].axle == Axle::CENTER;
+        const bool near_side = in.model.legs[i].y * side < 0.0;
+        PlannerLeg &leg = in.legs[i];
+        leg.measured[1] += leg.preload_cm + (centre == near_side ? 0.2 : -0.2);
+      }
+      planned(in, "its legs off too");
+    }
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.SmoothedUnderItsSeat") {
+  // The drive slowed under the seat's shift, and that smoothed over a length: planned as without.
+  for (const float smoothing : {0.0f, 20.0f, 45.0f}) {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), 25.0);
+    in.model.seat.fore_slow_down_cm_s = 25.0;
+    in.tuning.speed_smoothing_cm = smoothing;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    check(text("smoothed over %.0f cm: planned (%s)", static_cast<double>(smoothing), plan.summary),
+          plan.is_valid());
+  }
+  // Slowed by no more than the seat shifts at, where the drive may be slowed by more; and its seat
+  // where it can follow, a quick one's too, for which the rounds of the two do not settle.
+  for (const double shift : {15.0, 18.0, 22.0, 33.0}) {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), shift);
+    in.model.seat.fore_slow_down_cm_s = 25.0;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    check(text("a seat at %.0f cm/s: planned (%s)", shift, plan.summary), plan.is_valid());
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.PerWheelLiftsInTime") {
+  // Driven slowly, with quick legs and lazy ones and lifts eased: every plan it makes passes, where
+  // a corner's wheel comes to the edge by its own rise and the chassis comes down as wheels lift.
+  int planned = 0, all = 0;
+  for (const Curb &curb : {Curb{"Oblique30", true}, Curb{"ObliqueNeg30", true},
+                           Curb{"Oblique30", false}, Curb{"SidewalkTwisted", true}}) {
+    for (const float drive : {10.0f, 20.0f, 50.0f}) {
+      for (const float ease : {0.0f, 0.4f}) {
+        PlannerInput in = plan_on(plan_scenario(curb.id, curb.up));
+        in.tuning.drive_speed = drive;
+        in.tuning.lift_ease_seconds = ease;
+        in.tuning.leg_speed = ease > 0.0f ? 40.0f : 20.0f;
+        const CurbSchedule plan = per_wheel_planner().plan(in);
+        const std::string what = text("%s at %.0f cm/s, eased %.1f s", name_of(curb),
+                                      static_cast<double>(drive), static_cast<double>(ease));
+        ++all;
+        planned += plan.is_valid();
+        check(text("%s: planned (%s)", what, plan.summary),
+              plan.is_valid() || plan.summary.find("does not pass the check") == std::string::npos);
+      }
+    }
+  }
+  check(text("%d of %d planned", planned, all), planned == all);
+}
+
+TEST_CASE("Curb.CurbPlanner.PerWheelLevelsInInTime") {
+  // Legs slow to get going: the chassis goes to the height the crossing wants no faster than they
+  // take it there in the level-in's time.
+  for (const Curb &curb : {Curb{"Square", true}, Curb{"Square", false}, Curb{"RoadFalls", true}}) {
+    for (const float acceleration : {60.0f, 90.0f}) {
+      PlannerInput in = plan_on(plan_scenario(curb.id, curb.up));
+      in.tuning.leg_speed = 19.0f;
+      in.tuning.leg_acceleration = acceleration;
+      const CurbSchedule plan = per_wheel_planner().plan(in);
+      check(text("%s, %.0f cm/s^2: planned (%s)", name_of(curb), static_cast<double>(acceleration),
+                 plan.summary),
+            plan.is_valid());
+    }
+  }
+}
+
+TEST_CASE("Curb.CurbPlanner.PerWheelWaitsForItsSeat") {
+  // A slow seat: the crossing slowed until it is where the robot stands with it, however many
+  // rounds that takes, or another plan that asks less of it; or refused, for it.
+  int planned = 0, all = 0;
+  for (const Curb &curb : {Curb{"Square", true}, Curb{"Square", false}, Curb{"Oblique30", true},
+                           Curb{"SidewalkRises", false}}) {
+    for (const double speed : {3.0, 5.0, 8.0, 15.0}) {
+      const PlannerInput in = with_seat(plan_on(plan_scenario(curb.id, curb.up)), speed);
+      const CurbSchedule plan = per_wheel_planner().plan(in);
+      const std::string what = text("%s, the seat at %.0f cm/s", name_of(curb), speed);
+      ++all;
+      if (!plan.is_valid()) {
+        check(text("%s: refused for it (%s)", what, plan.summary),
+              plan.summary.find("the seat") != std::string::npos);
+        continue;
+      }
+      ++planned;
+      double least = 1e9, most = -1e9;
+      for (const ScheduleSample &s : plan.samples) {
+        least = min(least, s.seat_x);
+        most = max(most, s.seat_x);
+      }
+      check(text("%s: as it is planned to (%.1f to %.1f cm)", what, least, most),
+            plan.seat_planned || most - least < 0.01);
+    }
+  }
+  check(text("%d of %d planned", planned, all), planned >= all - 1);
+  // With the one walk to plan it with, none: slowed round after round until the seat is there. And
+  // of two walks the one whose seat is there, though the other's floor is the faster.
+  const SettingFor no_hand_off("Curb.ClimbCentreHandOff", 0);
+  for (const bool knots : {false, true}) {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), 5.0);
+    in.model.seat.x_range[1] = 27.0;
+    in.model.seat.height_cm = 40.0;
+    in.tuning.leg_speed = 60.0f;
+    in.tuning.leg_acceleration = 800.0f;
+    in.try_knots = in.try_search = knots;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    check(text("%s: planned with its seat (%s)", std::string(knots ? "all walks" : "no walk"),
+               plan.summary),
+          plan.is_valid() && plan.seat_planned);
+  }
+  // And one there is no time for: a plan is made, and does not get past the tests.
+  {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Oblique30", true)), 5.0);
+    in.model.seat.x_range[1] = 27.0;
+    in.model.seat.height_cm = 40.0;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    check(text("too slow a seat: %s", plan.summary),
+          !plan.is_valid() && plan.summary.find("does not pass the check") != std::string::npos);
+  }
+  // And one that stops on the way.
+  int stops = 0;
+  for (const bool up : {true, false}) {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Square", up)), 12.0);
+    in.tuning.max_planned_tilt_deg = 0.0f;
+    in.tuning.min_stability_margin = 6.0f;
+    in.tuning.min_speed_fraction = 0.8f;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    note(text("%s: %s", std::string(up ? "up" : "down"), plan.summary));
+    check(text("%s, stopping: planned (%s)", std::string(up ? "up" : "down"), plan.summary),
+          plan.is_valid());
+    stops += plan.planned_stops > 0 && plan.seat_planned;
+  }
+  check(text("%d with a stop, and with its seat", stops), stops > 0);
 }
 
 TEST_CASE("Curb.CurbPlanner.SteadyCrosses") {
@@ -362,39 +711,6 @@ void finds(const std::string &of, const PlannerInput &in, const CurbSchedule &go
   }
 }
 
-/** The first sample with a wheel off the ground, and the last. */
-int first_up(const CurbSchedule &p) {
-  int k = 0;
-  while (p.samples[k].airborne_mask == 0) {
-    ++k;
-  }
-  return k;
-}
-int last_up(const CurbSchedule &p) {
-  int k = count(p.samples) - 1;
-  while (p.samples[k].airborne_mask == 0) {
-    --k;
-  }
-  return k;
-}
-/** Every sample from k on changed. */
-void from(CurbSchedule &p, int k, const std::function<void(ScheduleSample &)> &change) {
-  for (; k < count(p.samples); ++k) {
-    change(p.samples[k]);
-  }
-}
-PlannerInput with_seat(PlannerInput in, double speed) {
-  ModelSeat &seat = in.model.seat;
-  seat.has = true;
-  seat.zero_pivot = Vec2d(0.0, 30.0);
-  seat.mechanism_mass_kg = 5.0;
-  seat.payload_mass_kg = 40.0;
-  seat.payload_offset = Vec2d(0.0, 40.0);
-  seat.height_cm = 45.0;
-  seat.x_range = Vec2d(-20.0, 20.0);
-  seat.shift_speed_cm_s = speed;
-  return in;
-}
 } // namespace
 
 TEST_CASE("Curb.CurbPlanner.CheckOfAPlansForm") {
