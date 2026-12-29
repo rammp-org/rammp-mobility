@@ -28,7 +28,9 @@ constexpr double kMostSampleCm = 2.0;
 /** How far apart planned stops are at the least (cm): next to each other, it never leaves the first. */
 constexpr double kStopsApartCm = 3.0;
 /** The rounds in which the robot is stood on its terrain (stood_on_its_terrain). */
-constexpr int kStandRounds = 3;
+constexpr int kStandRounds = 6;
+/** How far apart (cm) the wheels it stands on are for its lean to be taken from them. */
+constexpr double kStandApartCm = 15.0;
 /** A planned stop's re-pose is looked at in this many poses. */
 constexpr int kDwellPoses = 8;
 /** The share of swing_clearance a wheel on its way up is over the edge by, at the least. */
@@ -936,12 +938,14 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
  * as high and leaning as those that are on the ground hold it there. What it measures of itself and
  * what it sees of the ground are off from each other by some millimetres, and the executor takes
  * that up (LevelState's biases, as much as kMaxPlaneBiasCm); in the model, a robot over its ground
- * by them stands on nothing. As it is where fewer than three wheels are that near the ground.
+ * by them stands on nothing. As it is where fewer than three wheels are that near the ground, or
+ * they are not that near it together.
  */
 static PlannerInput stood_on_its_terrain(const PlannerInput &in) {
   const PlanModel m(in);
   PlannerInput out = in;
   std::uint32_t standing = 0;
+  double most_off = 0.0;
   double height = in.origin_z,
          rise[2] = {sin(deg_to_rad(in.attitude_deg.x())), sin(deg_to_rad(in.attitude_deg.y()))};
   for (int again = 0; again < kStandRounds; ++again) {
@@ -952,17 +956,24 @@ static PlannerInput stood_on_its_terrain(const PlannerInput &in) {
                                               Vec3d(in.origin.x(), in.origin.y(), height), Vec3d{});
     // How far each wheel is under where it stands on its surface, and the plane through that.
     double n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sr = 0, sxr = 0, syr = 0;
+    constexpr double kAnywhere = 1e9;
+    Vec2d least(kAnywhere, kAnywhere), most(-kAnywhere, -kAnywhere);
+    most_off = 0.0;
     for (int i = 0; i < m.num_legs(); ++i) {
       const Vec2d leg = in.legs[i].measured;
       const Vec3d w = f.to_world(Vec3d(leg.x(), m.leg_y(i), leg.y()));
       const Vec2d xy(w.x(), w.y());
       const bool far_side = in.terrain.distance_past_edge(xy) >= 0.0;
       const double under = m.contact_centre_z(i, xy, far_side, lean.x(), lean.y()) - w.z();
-      if (again == 0 && !in.legs[i].off_ground && abs(under) <= kMaxPlaneBiasCm) {
+      // (Those that come that near as it is set down on the others stand too.)
+      if (!in.legs[i].off_ground && abs(under) <= kMaxPlaneBiasCm) {
         standing |= 1u << i;
       }
       if ((standing >> i) & 1u) {
+        most_off = max(most_off, abs(under));
         const double x = leg.x(), y = m.leg_y(i);
+        least = Vec2d(min(least.x(), x), min(least.y(), y));
+        most = Vec2d(max(most.x(), x), max(most.y(), y));
         n += 1.0;
         sx += x;
         sy += y;
@@ -973,6 +984,16 @@ static PlannerInput stood_on_its_terrain(const PlannerInput &in) {
         sxr += x * under;
         syr += y * under;
       }
+    }
+    // (Its lean one way only from wheels apart that way: of one side's by themselves, nearly in a
+    // row, a few millimetres between them would make degrees.)
+    if (!(most.x() - least.x() >= kStandApartCm)) {
+      sxx = 1.0;
+      sx = sxy = sxr = 0.0;
+    }
+    if (!(most.y() - least.y() >= kStandApartCm)) {
+      syy = 1.0;
+      sy = sxy = syr = 0.0;
     }
     const double det =
         n * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
@@ -992,8 +1013,8 @@ static PlannerInput stood_on_its_terrain(const PlannerInput &in) {
   out.origin_z = height;
   out.attitude_deg = Vec2d(rad_to_deg(asin(clamp(rise[0], -1.0, 1.0))),
                            rad_to_deg(asin(clamp(rise[1], -1.0, 1.0))));
-  return is_finite(out.origin_z) && is_finite(out.attitude_deg.x()) &&
-                 is_finite(out.attitude_deg.y())
+  return most_off <= kMaxPlaneBiasCm && is_finite(out.origin_z) &&
+                 is_finite(out.attitude_deg.x()) && is_finite(out.attitude_deg.y())
              ? out
              : in;
 }

@@ -3383,8 +3383,10 @@ void Planner::drive_seat_path(const Plan &p, int k0, double x0, std::span<const 
   const std::vector<double> &v_plan = count(p.v_no_fore) == num_s_ ? p.v_no_fore : p.v;
   const double fast = seat_shift_speed(false), fast_aft = seat_shift_speed(true);
   const double accel = seat.shift_accel_cm_s2;
+  // (By no more than the seat shifts at, though its bands to come may ask more of it than that.)
+  const double most_slowed = min(fast, seat.fore_slow_down_cm_s);
   auto drive = [&](double v, double rate) {
-    return rate > 0.0 ? min(v, max(floor_, cruise_ - min(rate, seat.fore_slow_down_cm_s))) : v;
+    return rate > 0.0 ? min(v, max(floor_, cruise_ - min(rate, most_slowed))) : v;
   };
   out_path.assign(num_s_, x0);
   out_fore.assign(num_s_, kNoCap);

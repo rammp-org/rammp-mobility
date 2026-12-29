@@ -347,8 +347,7 @@ TEST_CASE("Curb.CurbPlanner.EndsWithItsCentreWheelsHome") {
 
 TEST_CASE("Curb.CurbPlanner.RehearsedOnTheGroundItStandsOn") {
   // What the robot measures of itself puts it over the ground it sees, or into it, or leaning on it:
-  // it stands on it all the same, and is not refused for it. Askew by more than the executor takes
-  // up, it is.
+  // it stands on it all the same, and is not refused for it.
   for (const bool up : {true, false}) {
     const PlannerInput level = plan_on(plan_scenario("Square", up));
     for (const double over : {-1.2, -0.7, 0.7, 1.0, 1.3}) {
@@ -359,13 +358,31 @@ TEST_CASE("Curb.CurbPlanner.RehearsedOnTheGroundItStandsOn") {
                  over, plan.summary),
             plan.is_valid());
     }
-    for (const Vec2d &lean : {Vec2d(0.7, 0.0), Vec2d(-0.7, 0.0), Vec2d(0.0, 1.0)}) {
+    for (const Vec2d &lean :
+         {Vec2d(0.7, 0.0), Vec2d(-0.7, 0.0), Vec2d(0.0, 1.0), Vec2d(0.0, -1.0)}) {
       PlannerInput in = level;
       in.attitude_deg = lean;
       const CurbSchedule plan = per_wheel_planner().plan(in);
       check(text("%s, leaning %.1f / %.1f deg: planned (%s)", std::string(up ? "up" : "down"),
                  lean.x(), lean.y(), plan.summary),
             plan.is_valid());
+    }
+    // Over it and leaning, only one side's wheels are as near the ground as the executor takes up:
+    // nearly in a row, and some millimetres between them, they do not say how the robot leans.
+    for (const double lean : {-1.4, 1.4}) {
+      for (const double off : {-0.3, 0.3}) {
+        PlannerInput in = level;
+        in.origin_z += 1.0;
+        in.attitude_deg = Vec2d(0.0, lean);
+        for (int i = 0; i < count(in.legs); ++i) {
+          in.legs[i].measured[1] += in.model.legs[i].axle == Axle::FRONT ? off : -off;
+        }
+        const CurbSchedule plan = per_wheel_planner().plan(in);
+        check(
+            text("%s, over the ground, leaning %.1f deg, its front legs %.1f cm off: planned (%s)",
+                 std::string(up ? "up" : "down"), lean, off, plan.summary),
+            plan.is_valid());
+      }
     }
   }
 }
@@ -379,6 +396,13 @@ TEST_CASE("Curb.CurbPlanner.SmoothedUnderItsSeat") {
     const CurbSchedule plan = per_wheel_planner().plan(in);
     check(text("smoothed over %.0f cm: planned (%s)", static_cast<double>(smoothing), plan.summary),
           plan.is_valid());
+  }
+  // Slowed by no more than the seat shifts at, where the drive may be slowed by more.
+  for (const double shift : {15.0, 18.0, 22.0}) {
+    PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), shift);
+    in.model.seat.fore_slow_down_cm_s = 25.0;
+    const CurbSchedule plan = per_wheel_planner().plan(in);
+    check(text("a seat at %.0f cm/s: planned (%s)", shift, plan.summary), plan.is_valid());
   }
 }
 
