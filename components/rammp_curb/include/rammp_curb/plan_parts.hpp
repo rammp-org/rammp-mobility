@@ -189,6 +189,9 @@ double lift_lead_seconds(const WheelMove &g, const LiftWay &way, double speed, c
 LiftWay lift_way(const WheelMove &g, std::span<const double> v, std::span<const double> b,
                  double seconds, double over_window, double sample_cm);
 
+/** The most (cm) a leg on its way up may hold the chassis up as that comes down on it. */
+inline constexpr double kMostPropCm = 4.5;
+
 /** What a wheel's way up comes to (rising). */
 struct Rising {
   /**

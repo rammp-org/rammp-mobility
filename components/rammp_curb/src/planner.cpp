@@ -1984,6 +1984,8 @@ constexpr double kWindowMovedCm = 1.0 + 1e-6;
 constexpr double kLandingLateSeconds = 0.05;
 /** The share of swing_clearance a rising wheel is over the edge by (check_plan asks 0.4). */
 constexpr double kPlannedRisingShare = 0.5;
+/** An eased lift is made faster where it props the chassis up by more (cm; kMostPropCm: refused). */
+constexpr double kPlannedPropCm = 4.0;
 /** How often the timing is found again for the heights, and a lift moved sooner by at least (s). */
 constexpr int kInTimeRounds = 4;
 constexpr double kLeastSoonerSeconds = 0.03;
@@ -3772,9 +3774,12 @@ void Planner::hurry_eased_lifts(Plan &p) const {
       continue;
     }
     const WheelMove g = wheel_move(in_, m_, i, d_up_[i], d_down_[i], paths);
-    while (w.lift_speed < g.speed_up &&
-           rising(m_, i, g, d_up_[i], w.s_lift_start, w.lift_speed, p.v, paths).over_edge <
-               kPlannedRisingShare * t_.swing_clearance) {
+    auto lags = [&] {
+      const Rising up = rising(m_, i, g, d_up_[i], w.s_lift_start, w.lift_speed, p.v, paths);
+      return up.over_edge < kPlannedRisingShare * t_.swing_clearance ||
+             up.over_ground < -kPlannedPropCm;
+    };
+    while (w.lift_speed < g.speed_up && lags()) {
       w.lift_speed = min(g.speed_up, kHurriedLift * w.lift_speed);
     }
   }
@@ -5503,11 +5508,14 @@ int Planner::late_wheel(const Plan &p, double *out_short, std::string *out_why) 
           text("the '%s' wheel is not down in the %.2f s its landing has", leg_name(i), w.t_plant);
     } else if (!w.held_from_start) {
       const double speed = w.lift_speed > 0.0 ? min(w.lift_speed, g.speed_up) : g.speed_up;
-      const double over = rising(m_, i, g, d_up_[i], w.s_lift_start, speed, p.v, paths).over_edge;
-      lacks = kPlannedRisingShare * t_.swing_clearance - over;
+      const Rising up = rising(m_, i, g, d_up_[i], w.s_lift_start, speed, p.v, paths);
+      lacks = kPlannedRisingShare * t_.swing_clearance - up.over_edge;
       if (lacks > 1e-6) {
         why = text("the '%s' wheel, lifted at %.1f cm, comes over the edge with %.2f cm to spare",
-                   leg_name(i), w.s_lift_start, over);
+                   leg_name(i), w.s_lift_start, up.over_edge);
+      } else if (up.over_ground < -kMostPropCm) {
+        why = text("the '%s' wheel, lifted at %.1f cm, holds the chassis %.1f cm up", leg_name(i),
+                   w.s_lift_start, -up.over_ground);
       }
     }
     if (!why.empty()) {
@@ -5541,6 +5549,11 @@ bool Planner::heights_in_time(Plan &p) const {
     passes(p);
     compute_timing(p);
     ok = height_path(p);
+    if (!ok) {
+      // (Off the ground together with one it may not be, now that it lifts sooner: slowed for it.)
+      speed_envelope(p);
+      ok = height_path(p);
+    }
   }
   return ok;
 }
