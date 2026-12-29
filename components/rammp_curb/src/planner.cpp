@@ -1922,6 +1922,10 @@ constexpr int kCapAfterLevelIn = 200;
  * (plan_seat), each timing the crossing at the last round's drive.
  */
 constexpr int kSeatDriveRounds = 4;
+/** Rounds more, each going half the way of the last two, where the seat could not follow those. */
+constexpr int kSeatHalvedRounds = 6;
+/** How far (cm) behind its planned path the seat may come, following it at the planned speed. */
+constexpr double kSeatFollowsCm = 0.5;
 /**
  * The drive's speed under the seat's shift, cm/s: rounds that change it
  * by no more than this anywhere have settled.
@@ -3448,12 +3452,26 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
     p.first_fail = first_fail_of(p);
     return is_ok(p);
   };
+  // The seat can follow path as fast as it shifts, at the speeds as they are now.
+  auto follows = [&](const std::vector<double> &path) {
+    double x = path[k0];
+    for (int k = k0 + 1; k < num_s_; ++k) {
+      const double dt =
+          ds_ / max(kMinTimingSpeed, max(p.v[k], p.v[k - 1])) + dwell_seconds(p, k - 1);
+      x += clamp(path[k] - x, -seat_shift_speed(true) * dt, seat_shift_speed(false) * dt);
+      if (abs(path[k] - x) > kSeatFollowsCm) {
+        return false;
+      }
+    }
+    return true;
+  };
   // The bands and choices are the free seat's at these speeds.
   if (!reverify(false)) {
     return false;
   }
   int drive_rounds = 0;
-  for (int round = 0; round < kSeatPathRounds + (drive ? kSeatDriveRounds : 0) && !stopped();
+  for (int round = 0;
+       round < kSeatPathRounds + (drive ? kSeatDriveRounds + kSeatHalvedRounds : 0) && !stopped();
        ++round) {
     // How far the seat may move from sample k - 1 to k.
     // (Forward, Step; aft, step_aft: seat_shift_speed.)
@@ -3532,13 +3550,18 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
         }
         if (!settled) {
           // Timed at this round's drive: with rounds to go, the seat found again at it; on the
-          // last, this seat kept where it verifies at it (the rounds can swing a sample or two
-          // about where the seat sets off).
+          // last, this seat kept where it can be followed and verifies at it (the rounds can swing
+          // a sample or two about where the seat sets off). Where it cannot be, they swing by more
+          // than that: on, by half as much each time.
+          for (int k = 0; k < num_s_ && drive_rounds >= kSeatDriveRounds; ++k) {
+            const double cap = 0.5 * (min(fore[k], cruise_) + min(p.fore_cap[k], cruise_));
+            fore[k] = cap < cruise_ - 1e-6 ? cap : kNoCap;
+          }
           p.fore_cap = std::move(fore);
           speed_envelope(p);
           p.height_ok = heights_in_time(p);
-          if (++drive_rounds < kSeatDriveRounds) {
-            if (!reverify(false)) {
+          if (++drive_rounds < kSeatDriveRounds || !follows(path)) {
+            if (drive_rounds >= kSeatDriveRounds + kSeatHalvedRounds || !reverify(false)) {
               return false;
             }
             continue;
@@ -3577,7 +3600,7 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
         if (released) {
           speed_envelope(p);
           p.height_ok = heights_in_time(p);
-          if (!reverify(true)) {
+          if (!reverify(true) || !follows(p.seat_fix)) {
             p.seat_cap = kept;
             speed_envelope(p);
             p.height_ok = heights_in_time(p);

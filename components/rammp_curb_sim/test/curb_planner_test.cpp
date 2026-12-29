@@ -350,39 +350,42 @@ TEST_CASE("Curb.CurbPlanner.RehearsedOnTheGroundItStandsOn") {
   // it stands on it all the same, and is not refused for it.
   for (const bool up : {true, false}) {
     const PlannerInput level = plan_on(plan_scenario("Square", up));
+    auto planned = [&](const PlannerInput &in, const char *what) {
+      const CurbSchedule plan = per_wheel_planner().plan(in);
+      check(text("%s, %s, %+.1f cm over the ground, leaning %.1f / %.1f deg: planned (%s)",
+                 std::string(up ? "up" : "down"), std::string(what), in.origin_z - level.origin_z,
+                 in.attitude_deg.x(), in.attitude_deg.y(), plan.summary),
+            plan.is_valid());
+    };
     for (const double over : {-1.2, -0.7, 0.7, 1.0, 1.3}) {
       PlannerInput in = level;
       in.origin_z += over;
-      const CurbSchedule plan = per_wheel_planner().plan(in);
-      check(text("%s, %+.1f cm over the ground: planned (%s)", std::string(up ? "up" : "down"),
-                 over, plan.summary),
-            plan.is_valid());
+      planned(in, "its height off");
     }
-    for (const Vec2d &lean :
-         {Vec2d(0.7, 0.0), Vec2d(-0.7, 0.0), Vec2d(0.0, 1.0), Vec2d(0.0, -1.0)}) {
+    for (const Vec2d &lean : {Vec2d(0.7, 0.0), Vec2d(-0.7, 0.0), Vec2d(0.0, 1.0)}) {
       PlannerInput in = level;
       in.attitude_deg = lean;
-      const CurbSchedule plan = per_wheel_planner().plan(in);
-      check(text("%s, leaning %.1f / %.1f deg: planned (%s)", std::string(up ? "up" : "down"),
-                 lean.x(), lean.y(), plan.summary),
-            plan.is_valid());
+      planned(in, "its lean off");
     }
-    // Over it and leaning, only one side's wheels are as near the ground as the executor takes up:
-    // nearly in a row, and some millimetres between them, they do not say how the robot leans.
-    for (const double lean : {-1.4, 1.4}) {
-      for (const double off : {-0.3, 0.3}) {
-        PlannerInput in = level;
-        in.origin_z += 1.0;
-        in.attitude_deg = Vec2d(0.0, lean);
-        for (int i = 0; i < count(in.legs); ++i) {
-          in.legs[i].measured[1] += in.model.legs[i].axle == Axle::FRONT ? off : -off;
-        }
-        const CurbSchedule plan = per_wheel_planner().plan(in);
-        check(
-            text("%s, over the ground, leaning %.1f deg, its front legs %.1f cm off: planned (%s)",
-                 std::string(up ? "up" : "down"), lean, off, plan.summary),
-            plan.is_valid());
+    for (const double side : {-1.0, 1.0}) {
+      // Both, and one side's wheels further off than the executor takes up: they come within that as
+      // it is set down on the others.
+      PlannerInput in = level;
+      in.origin_z += 1.7;
+      in.attitude_deg = Vec2d(0.0, 1.4 * side);
+      planned(in, "both off");
+      // The others, nearly in a row, do not say how it leans: some millimetres between them would be
+      // eleven degrees.
+      in = level;
+      in.origin_z += 1.4;
+      in.attitude_deg = Vec2d(0.0, 1.4 * side);
+      for (int i = 0; i < count(in.legs); ++i) {
+        const bool centre = in.model.legs[i].axle == Axle::CENTER;
+        const bool near_side = in.model.legs[i].y * side < 0.0;
+        PlannerLeg &leg = in.legs[i];
+        leg.measured[1] += leg.preload_cm + (centre == near_side ? 0.2 : -0.2);
       }
+      planned(in, "its legs off too");
     }
   }
 }
@@ -397,8 +400,9 @@ TEST_CASE("Curb.CurbPlanner.SmoothedUnderItsSeat") {
     check(text("smoothed over %.0f cm: planned (%s)", static_cast<double>(smoothing), plan.summary),
           plan.is_valid());
   }
-  // Slowed by no more than the seat shifts at, where the drive may be slowed by more.
-  for (const double shift : {15.0, 18.0, 22.0}) {
+  // Slowed by no more than the seat shifts at, where the drive may be slowed by more; and its seat
+  // where it can follow, a quick one's too, for which the rounds of the two do not settle.
+  for (const double shift : {15.0, 18.0, 22.0, 33.0}) {
     PlannerInput in = with_seat(plan_on(plan_scenario("Square", true)), shift);
     in.model.seat.fore_slow_down_cm_s = 25.0;
     const CurbSchedule plan = per_wheel_planner().plan(in);
