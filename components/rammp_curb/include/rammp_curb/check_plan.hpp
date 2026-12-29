@@ -9,7 +9,7 @@
 /**
  * Whether a plan of a crossing may be driven, whoever made it: a look at the plan alone against the
  * robot, the terrain and the tuning it was asked for with, by none of the planner's own working. It
- * is what CurbPlanner::plan holds a planner's plans to first (then rehearse_plan):
+ * is what every planner's plans are held to first (then rehearse_plan; tested_plan is both):
  *
  *  - its form: a wheel for every leg and a sample every sample_cm of travel (0.1 to 2 cm), from
  *    where the robot stands along the heading it was asked for; every number a number; each wheel's
@@ -78,5 +78,12 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan);
  * For a plan check_plan finds nothing wrong with. Some tens of milliseconds.
  */
 PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan);
+
+/**
+ * plan, where check_plan and then rehearse_plan find nothing wrong with it for the crossing in asks
+ * for; else a refusal that says what they do (its summary the first of it, its lines plan's and all
+ * that is said, its work plan's). A refusal comes back as it is.
+ */
+CurbSchedule tested_plan(const PlannerInput &in, CurbSchedule plan);
 
 } // namespace rammp::curb

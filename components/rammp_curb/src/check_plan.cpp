@@ -57,6 +57,7 @@ constexpr double kSecondsOff = 1.0;
  */
 constexpr double kEndHeightCm = 3.0;
 constexpr double kEndWalkCm = 2.0;
+constexpr double kEndWalkShare = 0.8;
 constexpr double kEndTiltDeg = 0.5;
 /** What a landing's time may be short of what the leg takes (s). */
 constexpr double kLandingSlackSeconds = 0.1;
@@ -435,11 +436,28 @@ void Check::end(const PlanModel &m) {
   if (const double tilt = inclination_deg(s.pitch_deg, s.roll_deg); tilt > kEndTiltDeg) {
     wrong(text("it ends with the base inclined %.2f deg (%.1f at most)", tilt, kEndTiltDeg));
   }
+  // Its centre wheels home -- or, slow ones, on their way there since the last wheel took its load
+  // (the executor waits for them to get there).
+  double last = 0.0;
+  for (const WheelPlan &w : plan_.wheels) {
+    last = max(last, w.s_loaded);
+  }
+  const int k_last = clamp(ceil_to_int(last / ds_), 0, num_ - 1);
+  const double shift = max(0.1, static_cast<double>(t_.center_shift_speed));
+  const double aft = max_aft_walk_per_cm_now(m.is_climb(), in_.model);
   for (int i = 0; i < m.num_legs(); ++i) {
-    const double off = m.is_centre(i) ? s.x[m.side(i)] - in_.legs[i].measured.x() : 0.0;
-    if (abs(off) > kEndWalkCm) {
-      wrong(text("it ends with the '%s' wheel %+.1f cm from where it stood (%.0f at most)", name(i),
-                 off, kEndWalkCm));
+    if (!m.is_centre(i)) {
+      continue;
+    }
+    const double home = in_.legs[i].measured.x(), off = s.x[m.side(i)] - home;
+    double left = abs(plan_.samples[k_last].x[m.side(i)] - home);
+    for (int k = k_last + 1; k < num_; ++k) {
+      const double step = ds_ * shift / max(kMinTimingSpeed, plan_.samples[k].v_drive);
+      left -= kEndWalkShare * (off > 0.0 ? min(step, aft * ds_) : step);
+    }
+    if (abs(off) > max(kEndWalkCm, left)) {
+      wrong(text("it ends with the '%s' wheel %+.1f cm from where it stood (%.1f at most)", name(i),
+                 off, max(kEndWalkCm, left)));
     }
   }
 }
@@ -817,8 +835,8 @@ void Check::timing(const PlanModel &m) {
       }
       // The time it is planned over, by which the executor begins it too, and by which it is late.
       const double fastest = *std::max_element(v.begin() + g.k_up, v.begin() + g.k_down + 1);
-      const double lead = lift_lead_seconds(g, fastest, speed, t_, ds_);
-      const double shortest = lift_lead_seconds(g, fastest, g.speed_up, t_, ds_);
+      const double lead = lift_lead_seconds(g, {fastest, fastest}, speed, t_, ds_);
+      const double shortest = lift_lead_seconds(g, {fastest, fastest}, g.speed_up, t_, ds_);
       const double ahead = seconds(w.s_lift_start, w.s_clear);
       if (w.t_lift < lead - kTimesSlackSeconds || w.t_lift_min < shortest - kTimesSlackSeconds ||
           abs(w.t_lift - w.t_ease - w.t_lift_min) > kTimesSlackSeconds) {
@@ -945,6 +963,29 @@ PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan) {
                                                       : "stands in its keep-off window"));
   }
   return out;
+}
+
+CurbSchedule tested_plan(const PlannerInput &in, CurbSchedule plan) {
+  if (!plan.is_valid()) {
+    return plan;
+  }
+  PlanCheck found = check_plan(in, plan);
+  if (found.is_ok()) {
+    found = rehearse_plan(in, plan);
+  }
+  if (found.is_ok()) {
+    return plan;
+  }
+  CurbSchedule refused;
+  refused.summary = text("its plan does not pass the check: %s (%d thing%s in all)",
+                         found.wrong.empty() ? std::string("?") : found.wrong.front(),
+                         found.num_wrong, found.num_wrong == 1 ? "" : "s");
+  refused.plan_work = plan.plan_work;
+  refused.lines = std::move(plan.lines);
+  for (const std::string &line : found.wrong) {
+    refused.lines.push_back("wrong: " + line);
+  }
+  return refused;
 }
 
 } // namespace rammp::curb
