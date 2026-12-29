@@ -18,7 +18,7 @@ flowchart LR
   subgraph lib["rammp-mobility"]
     level["level::Law::step"]
     subgraph crossing["a curb"]
-      fit["curb::fit_terrain"] -- Terrain --> plan["curb::plan_crossing"] -- CurbSchedule --> exec["curb::Executor::tick"]
+      fit["curb::fit_terrain"] -- Terrain --> plan["curb::CurbPlanner::plan"] -- CurbSchedule --> exec["curb::Executor::tick"]
       stab["stability"] -- "how far from tipping" --> plan
       stab --> exec
       watch["monitor"] -- "on, slower, hold, stop" --> exec
@@ -41,7 +41,7 @@ flowchart LR
 | `rammp_terrain` | the ground ahead as two planes and the edge between them. Header-only. | `rammp_math` |
 | `rammp_stability` | how far a robot on wheels is from tipping, as it would stand and as it is measured: its centre of mass with its legs and its seat where they are, where each wheel touches a slope, and what braking and speeding up take off it. | `rammp_math`, `rammp_support` |
 | `rammp_monitor` | what stops a robot on its way over a curb, whatever drives it: the ground against the terrain it was told of, its attitude, its margin, its legs, a wheel's rim, readings that are lost, a chassis that runs away. | `rammp_terrain`, `rammp_math`, `rammp_support` |
-| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, and the executor that carries it out against what is measured; with them the robot's model, a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_stability`, `rammp_monitor`, `rammp_terrain`, `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
+| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, by whichever planner is asked, and the executor that carries it out against what is measured; with them the robot's model, a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_stability`, `rammp_monitor`, `rammp_terrain`, `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
 | `rammp_curb_sim` | a plan followed step by step on its own, for tests: is every wheel clear, does the robot stand. | `rammp_curb` |
 | `rammp_support` | what the others are written with: settings that are changed by name while the program runs, work done side by side by whatever the program has for it, a vector that starts without allocating, text, scopes. | |
 
@@ -144,7 +144,7 @@ robot of 90 kg, a 10 cm curb it meets 10 degrees off square, the plan, and the
 executor run on it.
 
 ```
-$ build/test/curb_example 10
+$ build/test/curb_example 10     # curb_example 10 steady: by the other planner (below)
 per-wheel plan: level; floor 24.6 cm/s, margin 3.24 cm, corridor 9.00 cm, ... crossing 5.1 s; planned in 678.6 ms
      39.5  lift   front_right  (clear by 58.0, 0.53 s ahead) ...
      48.9  lift   front_left   (clear by 68.0, 0.55 s ahead) ...
@@ -192,6 +192,66 @@ rammp::AnySetting::find("Curb.PlanWorkBudget")->set_number(300000);
 A setting is there in a program that uses the part it belongs to, from `main()`
 on (`find` gives a null pointer for one that is not): so no plan while the
 program's own global objects are still being made.
+
+### Another planner
+
+What makes a `CurbSchedule` of a `PlannerInput` is a `curb::CurbPlanner`, and the
+executor, a `PlanTask` and the dry runs take any. Two are here:
+
+| name | what | a plan takes |
+| --- | --- | --- |
+| `per-wheel` | `plan_crossing`, and what is used unless another is asked for: a search over the centre wheels' walks, the speed and the base's tilt | tenths of a second to seconds |
+| `steady` | one speed, as near one height as the legs allow, level, the centre wheels forward for the front wheels and aft for the rear ones; what needs more it refuses | a tenth of a second or so |
+
+`steady` is there to compare with, and as an example of one
+([`steady_planner.cpp`](components/rammp_curb/src/steady_planner.cpp)).
+
+```cpp
+#include "rammp_curb/curb_planner.hpp"
+
+const curb::CurbPlanner *planner = curb::CurbPlanner::find("steady"); // a null pointer: no such one
+const curb::CurbSchedule plan = planner->plan(in);
+
+// One of your own, here made of another. It is found by its name for as long as it lives.
+class Wide final : public curb::CurbPlanner {
+public:
+  Wide() : CurbPlanner("wide", "The per-wheel search, 2 cm further from tipping.") {}
+
+protected:
+  curb::CurbSchedule make(const curb::PlannerInput &in) const override {
+    curb::PlannerInput wider = in;
+    wider.tuning.min_stability_margin += 2.0f;
+    return curb::plan_crossing(wider);
+  }
+};
+const Wide wide;
+```
+
+One written from nothing has `curb::PlanModel` to ask what a pose allows, and
+[`plan_parts.hpp`](components/rammp_curb/include/rammp_curb/plan_parts.hpp) for what
+every planner needs: where a crossing starts, how long a wheel takes to lift and to land,
+a path through bands, and the rest of a schedule once its choices are made.
+
+**A plan is not taken on trust**, however a planner comes by it, a learned one too. `plan()`
+puts it to two tests, and refuses one that fails either, saying why:
+
+- [`curb::check_plan`](components/rammp_curb/include/rammp_curb/check_plan.hpp) looks at the
+  plan alone: every pose stands and reaches, no wheel is on the edge, each is up as it comes to
+  it, and nothing, the seat too, goes faster than it can.
+- `curb::rehearse_plan` drives it once in the model, with the executor that would drive the
+  robot by it: some 25 ms on a PC for a crossing. That has to end, on its wheels and without a
+  fault.
+
+What the robot then meets that the model did not have is the executor's to see, whoever planned.
+
+`per-wheel` is the exception: it holds its plans to its own checks as it searches, and is not
+put to these. They find something wrong with one or two in a hundred of its plans on random curbs
+with the default tuning, and with one in nine to one in four where the tuning is varied, the more
+widely the more: mostly a front or rear wheel's lift begun too late (the planner does not reckon
+how far such a wheel goes forward as it rises; the slower the drive, the more), or a seat too slow
+to be where the plan has it. The executor brakes for a late wheel, and mostly crosses all the
+same. `check_plan(in, plan)` and `rehearse_plan(in, plan)` say it of
+any plan.
 
 ## Watching a crossing
 

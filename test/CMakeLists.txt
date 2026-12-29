@@ -53,7 +53,7 @@ rammp_mobility_test(rammp_terrain rammp::terrain)
 rammp_mobility_test(rammp_stability rammp::stability)
 rammp_mobility_test(rammp_monitor rammp::monitor)
 rammp_mobility_test(rammp_curb rammp::curb)
-rammp_mobility_test(rammp_curb_sim rammp::curb_sim PARTS 12 COUNT 120)
+rammp_mobility_test(rammp_curb_sim rammp::curb_sim PARTS 12 COUNT 134)
 
 # The README's example of a crossing, up and down.
 add_executable(curb_example ${PROJECT_SOURCE_DIR}/example/curb/curb_example.cpp)

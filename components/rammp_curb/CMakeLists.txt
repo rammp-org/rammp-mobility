@@ -1,5 +1,5 @@
 # rammp_curb: crossing a curb: the terrain ahead fitted (fit_terrain), a crossing planned over it
-# (plan_crossing) and driven (Executor). Always in double.
+# (CurbPlanner, plan_crossing) and driven (Executor). Always in double.
 if(ESP_PLATFORM)
   idf_component_register(SRC_DIRS "src" INCLUDE_DIRS "include"
                          REQUIRES rammp_linkage rammp_math rammp_monitor rammp_motion rammp_stability
@@ -8,15 +8,19 @@ if(ESP_PLATFORM)
 endif()
 
 add_library(rammp_curb
+  src/check_plan.cpp
+  src/curb_planner.cpp
   src/executor.cpp
   src/level.cpp
   src/load_share.cpp
+  src/plan_parts.cpp
   src/plan_task.cpp
   src/planner.cpp
   src/robot_model.cpp
   src/run_stats.cpp
   src/seat.cpp
   src/speed_law.cpp
+  src/steady_planner.cpp
   src/stick.cpp
   src/terrain_fit.cpp)
 add_library(rammp::curb ALIAS rammp_curb)
