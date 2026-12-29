@@ -2663,8 +2663,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   level.far_bias.tick(far_res, static_cast<float>(dt), enough(1));
 
   // The terrain monitor: the probes ahead of and under each wheel against the planes. Off by more
-  // than terrain_mismatch_cm: the terrain is not as detected. A surface they find off its plane,
-  // where too few wheels stand on it to say, is taken up by its bias; before any wheel has begun to
+  // than terrain_mismatch_cm: the terrain is not as detected. A surface they find off its plane by
+  // kTouchCm or more, where too few wheels stand on it to say, is taken up by its bias; before any wheel has begun to
   // cross, one off by more than kReplanTerrainCm is re-fitted and re-planned.
   {
     // Once a wheel has begun to cross no re-plan is possible: a surface further off than a plane's
@@ -2700,7 +2700,10 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
     Vec2d refit = Vec2d{};
     for (int plane = 0; plane < 2; ++plane) {
       const double off = tc.median_cm[plane];
-      if (tc.probes[plane] >= 2 && abs(off) >= kTerrainSeenCm && standing[plane] < enough(plane)) {
+      // (From kTouchCm on: a wheel is down that near its surface, and pressed in no further than
+      // its preload. Over ground lower than that, not taken up, it would be counted down in the
+      // air, and the next lift would drop the robot onto it.)
+      if (tc.probes[plane] >= 2 && abs(off) >= kTouchCm && standing[plane] < enough(plane)) {
         (plane == 1 ? level.far_bias : level.near_bias)
             .follow(static_cast<float>(off), static_cast<float>(dt));
       }

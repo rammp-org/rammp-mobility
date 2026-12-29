@@ -24,10 +24,7 @@ constexpr double kTerrainToleranceCm = 0.1;
  * neither surface: the face, the lip, a face that leans.
  */
 constexpr double kTerrainFaceBandCm = 4.0;
-/**
- * The traces see a surface, or something that lies on it, off its plane
- * from this far (cm) on.
- */
+/** The traces see something that lies on a surface from this far (cm) above the rest of it on. */
 constexpr double kTerrainSeenCm = 0.5;
 /**
  * Where to trace, along the heading from each wheel's centre (cm): behind it (a descent's lip),

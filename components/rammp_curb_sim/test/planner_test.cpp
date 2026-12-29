@@ -3793,6 +3793,32 @@ TEST_CASE("Curb.Executor.TerrainOff2cm") {
   }
 }
 
+TEST_CASE("Curb.Executor.TerrainOffByMillimetres") {
+  // The far surface lower than detected by a little more than a wheel's touchdown leaves open
+  // (kTouchCm): taken up by its bias like more is, or a wheel is counted as down in the air and the
+  // robot drops onto it when the next one lifts, for that while on fewer wheels than it stands on.
+  for (const char *curb : {"Square", "SidewalkRises", "Oblique30", "SidewalkTwisted"}) {
+    for (const bool up : {true, false}) {
+      const rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check("planned", s.is_valid())) {
+        continue;
+      }
+      for (const double off : {-0.3, -0.35, -0.4, -0.45, -0.475, -0.5}) {
+        const std::string what =
+            text("%s %s, the far surface %+.3f cm", std::string(curb), up ? "up" : "down", off);
+        rammp::curb::ExecDryRunOptions options;
+        options.true_offset_cm = Vec2d(0.0, off);
+        const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+        check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+        check(text("%s: on its wheels all the way (%.2f cm inside them)", what,
+                   r.min_margin_level_cm),
+              r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+      }
+    }
+  }
+}
+
 TEST_CASE("Curb.Executor.TerrainOff5cm") {
   // The far surface 5 cm off: the traces ahead see it before any wheel reaches it, and the crossing
   // faults -- "terrain not as detected" -- the robot braked to rest short of every window, upright;
