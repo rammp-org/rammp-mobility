@@ -11,6 +11,7 @@
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1827,8 +1828,8 @@ TEST_CASE("Curb.Executor.LostWhenBegunOrHalted") {
   if (!check("begun again", executor.begin(in, plan, good, why))) {
     return;
   }
-  // Halted by who runs it, the robot still rolling, and then the attitude gone: that is a fault too,
-  // and it is not at rest while its wheels turn.
+  // Halted by who runs it, the robot still rolling, and then the attitude gone: that is a fault
+  // too, and it is not at rest while its wheels turn.
   for (int k = 0; k < 200; ++k) {
     executor.tick(good, level, out);
   }
@@ -3790,6 +3791,187 @@ TEST_CASE("Curb.Executor.TerrainOff2cm") {
         expect_clean_fault(what, r, "a plane's bias takes up", in.tuning);
       }
     }
+  }
+}
+
+TEST_CASE("Curb.Executor.EachWheelOnItsOwnGround") {
+  // The far surface not quite where it was detected, by millimetres: all of it, a strip along its
+  // edge, more to one side than to the other, or as noise in what is traced. A wheel set down by
+  // the surface's one bias over ground a little lower than that has it is counted down in the air,
+  // and the robot drops onto it when the next one lifts, on fewer wheels for that while than it
+  // stands on. Each is set down where the trace under it has the ground.
+  for (const char *curb : {"Square", "SidewalkRises", "Oblique30", "SidewalkTwisted"}) {
+    for (const bool up : {true, false}) {
+      const rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check("planned", s.is_valid())) {
+        continue;
+      }
+      auto crosses = [&](const std::string &ground, const rammp::curb::ExecDryRunOptions &options) {
+        const std::string what = text("%s %s, %s", std::string(curb), up ? "up" : "down", ground);
+        const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+        check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+        check(text("%s: on its wheels all the way (%.2f cm inside them)", what,
+                   r.min_margin_level_cm),
+              r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+      };
+      for (const double off : {-0.3, -0.35, -0.4, -0.45, -0.475, -0.5, 0.45}) {
+        rammp::curb::ExecDryRunOptions options;
+        options.true_offset_cm = Vec2d(0.0, off);
+        crosses(text("the far surface %+.3f cm", off), options);
+      }
+      for (const double height : {0.45, 0.7, 1.0}) {
+        // (The first traces see little but the strip, and have the whole surface that high.)
+        rammp::curb::ExecDryRunOptions options;
+        options.ridge_height_cm = height;
+        options.ridge_past_edge_cm = 4.0;
+        options.ridge_width_cm = 8.0;
+        crosses(text("a strip %.2f cm high at the edge", height), options);
+      }
+      for (const double side : {-1.0, 1.0}) {
+        rammp::curb::ExecDryRunOptions options;
+        options.true_far_gradient = Vec2d(0.0, 0.01 * side);
+        crosses(text("the far surface %.1f mm a decimetre up to one side", side), options);
+      }
+      {
+        rammp::curb::ExecDryRunOptions options;
+        std::mt19937 random(7);
+        options.mismeasure = [&random](rammp::curb::ExecMeasure &m, const Executor &, double) {
+          for (rammp::curb::TerrainProbe &p : m.probes) {
+            // (The sum of three even ones, 4 mm rms: the same on every platform, as a normal
+            // distribution is not.)
+            double sum = 0.0;
+            for (int i = 0; i < 3; ++i) {
+              sum += 2.0 * (static_cast<double>(random()) / 4294967295.0) - 1.0;
+            }
+            p.z += 0.4 * sum;
+          }
+        };
+        crosses("4 mm of noise in every trace", options);
+      }
+      // Every trace off alike, as the surface was when it was detected: the ground is where the
+      // wheels stand that carry the robot. Those landing after them are pressed in no further than
+      // on ground seen where it is -- or they carry the robot alone.
+      double pressed = 0.0;
+      for (const double off : {0.0, 0.5, 1.0}) {
+        rammp::curb::ExecDryRunOptions options;
+        options.true_offset_cm = Vec2d(0.0, off);
+        options.load_n_per_cm = 800.0;
+        double most = 0.0;
+        options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+          for (rammp::curb::TerrainProbe &p : m.probes) {
+            p.z -= in.terrain.distance_past_edge(p.xy) >= 0.0 ? off : 0.0;
+          }
+          for (int i = 0; i < count(m.legs); ++i) {
+            const rammp::curb::ExecWheel &w = e.get_wheels()[i];
+            if (w.plane == 1 && w.state == rammp::curb::WheelState::PLANTED) {
+              most = max(most, m.legs[i].xz.y() - w.cmd_z);
+            }
+          }
+        };
+        crosses(text("every trace of the far surface %.1f cm low", off), options);
+        pressed = off == 0.0 ? most : pressed;
+        check(text("%s %s, every trace %.1f cm low: pressed in as on ground seen where it is "
+                   "(%.2f cm, %.2f there)",
+                   std::string(curb), up ? "up" : "down", off, most, pressed),
+              most <= pressed + 0.25);
+      }
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.HoldsStillAtRest") {
+  // Stopped with a wheel on the edge of a joint in the paving, or of a strip on it: a tyre bridges
+  // the joint its trace falls into, and stands on the strip once it is on that. The leg neither
+  // pushes down after the trace, the robot out of level with it, nor goes up and down as its own
+  // height moves the trace over the edge and back. Nor does it as its load comes and goes by which
+  // all traces are found to be low, near what counts as a wheel that carries.
+  enum class On { JOINT, STRIP, LOW };
+  struct Rest {
+    const char *curb;
+    bool up;
+    double at_cm;
+    /** A joint 2 cm wide from there on, a strip 8 cm wide about there, or every trace low. */
+    On on;
+    double past_edge_cm;
+  };
+  for (const Rest &rest : {Rest{"Oblique30", false, 123.0, On::JOINT, 30.1},
+                           Rest{"Oblique30", false, 103.0, On::JOINT, 13.8},
+                           Rest{"SidewalkTwisted", true, 123.0, On::JOINT, 7.8},
+                           Rest{"SidewalkRises", true, 87.0, On::STRIP, 18.9},
+                           Rest{"Oblique30", true, 136.0, On::LOW, 0.0}}) {
+    constexpr double kDeepCm = 1.4;
+    const rammp::curb::PlannerInput in = plan_on(plan_scenario(rest.curb, rest.up));
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check("planned", s.is_valid())) {
+      continue;
+    }
+    rammp::curb::ExecDryRunOptions options;
+    options.pause_at_travel_cm = rest.at_cm;
+    options.pause_seconds = 4.0;
+    if (rest.on == On::STRIP) {
+      options.ridge_past_edge_cm = rest.past_edge_cm;
+      options.ridge_width_cm = 8.0;
+      options.ridge_height_cm = kDeepCm;
+    }
+    options.load_n_per_cm = rest.on == On::LOW ? 400.0 : 0.0;
+    double still = 0.0;
+    std::array<double, 6> was{};
+    std::array<double, 6> moved{};
+    options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+      for (rammp::curb::TerrainProbe &p : m.probes) {
+        const double past = in.terrain.distance_past_edge(p.xy) - rest.past_edge_cm;
+        p.z -= rest.on == On::LOW                                  ? 0.95
+               : rest.on == On::JOINT && past >= 0.0 && past < 2.0 ? kDeepCm
+                                                                   : 0.0;
+      }
+      const double before = still;
+      still = m.speed_cm_s < 0.5 ? still + m.dt : 0.0;
+      for (int i = 0; i < min(count(e.get_wheels()), count(was)); ++i) {
+        const rammp::curb::ExecWheel &w = e.get_wheels()[i];
+        if (before >= 1.0 && still >= 1.0 && w.plane == 1 &&
+            w.state == rammp::curb::WheelState::PLANTED) {
+          moved[i] += abs(w.cmd_z - was[i]);
+        }
+        was[i] = w.cmd_z;
+      }
+    };
+    const std::string what =
+        text("%s %s, at rest at %.0f cm, %s %.1f cm past the edge", std::string(rest.curb),
+             rest.up ? "up" : "down", rest.at_cm,
+             rest.on == On::LOW ? "every trace low from"
+                                : (rest.on == On::STRIP ? "a strip" : "a joint"),
+             rest.past_edge_cm);
+    const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+    check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+    check(text("%s: level (%.2f deg)", what, r.max_tilt_deg), r.max_tilt_deg <= 1.7);
+    const double most = *std::max_element(moved.begin(), moved.end());
+    check(text("%s: its legs stay where they are (%.2f cm to and fro)", what, most), most <= 0.5);
+  }
+}
+
+TEST_CASE("Curb.Executor.OneWheelOnAStrip") {
+  // The first wheel across rolls onto a strip as the next one lands: its tyre is up on it before
+  // that is traced under it, and it stands over what is traced. That is no reason to take every
+  // trace for low, and the other for down where it is still in the air.
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Oblique30", false));
+  const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+  if (!check("planned", s.is_valid())) {
+    return;
+  }
+  for (const auto &[hz, at] :
+       {std::pair{120.0, 41.57}, std::pair{60.0, 41.0}, std::pair{60.0, 41.5}}) {
+    rammp::curb::ExecDryRunOptions options;
+    options.dt = 1.0 / hz;
+    options.load_n_per_cm = 800.0;
+    options.ridge_height_cm = 0.8;
+    options.ridge_past_edge_cm = at;
+    options.ridge_width_cm = 6.0;
+    const std::string what = text("a strip about %.2f cm past the edge, at %.0f Hz", at, hz);
+    const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+    check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+    check(text("%s: on its wheels all the way (%.2f cm inside them)", what, r.min_margin_level_cm),
+          r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
   }
 }
 
@@ -5823,8 +6005,8 @@ TEST_CASE("Curb.Planner.ShapedCentreWalk") {
   hips.centre_hip_turn_per_cm_x = Vec2d(0.2, -0.05);
   hips.centre_hip_max_accel = Vec2d(20.0, 20.0);
   const double bound = 0.5 * 20.0 / 0.2; // cm/s^2
-  // (Taken from where the command is from tick to tick, each a mean rate: the tick a walk ends in is
-  // walked for a part of it, and its rate seems to change by up to half as much again.)
+  // (Taken from where the command is from tick to tick, each a mean rate: the tick a walk ends in
+  // is walked for a part of it, and its rate seems to change by up to half as much again.)
   const double seen = 1.5 * bound;
   rammp::curb::ExecDryRunResult plain, shaped, rounded, no_hips;
   {
