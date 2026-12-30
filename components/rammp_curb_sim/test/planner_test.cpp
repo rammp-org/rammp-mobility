@@ -4,6 +4,7 @@
 // On the made-up robot and curbs of made_up_robot.hpp: no robot's own.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -22,6 +23,7 @@
 #include "check.hpp"
 #include "made_up_robot.hpp"
 
+#include "rammp_curb/back_out.hpp"
 #include "rammp_curb/executor.hpp"
 #include "rammp_curb/plan_task.hpp"
 #include "rammp_curb/planner.hpp"
@@ -4206,6 +4208,458 @@ TEST_CASE("Curb.Executor.SteersOutAndOn") {
   }
 }
 
+TEST_CASE("Curb.BackOut.TurnedAbout") {
+  // The robot, what is measured of it, its terrain and what it is sent, each seen from its other
+  // end: the same robot in the same world.
+  rammp::curb::PlannerInput in = plan_on(plan_scenario("SidewalkTwisted", true));
+  rammp::curb::RobotModel &model = in.model;
+  model.center_of_mass = Vec3d(model.center_of_mass.x() + 3.0, 1.5, model.center_of_mass.z());
+  model.seat.has = true;
+  model.seat.zero_pivot = Vec2d(-4.0, 30.0);
+  model.seat.mechanism_mass_kg = 5.0;
+  model.seat.payload_mass_kg = 40.0;
+  model.seat.payload_offset = Vec2d(6.0, 40.0);
+  model.seat.height_cm = 40.0;
+  model.seat.x_range = Vec2d(-20.0, 27.0);
+  in.terrain.step_height_range_cm = Vec2d(3.0, 21.0);
+  const rammp::curb::PlannerInput back = rammp::curb::turned_about(in);
+  const int n = count(in.legs);
+
+  std::mt19937 random(7);
+  auto any = [&random](double least, double most) {
+    return std::uniform_real_distribution<double>(least, most)(random);
+  };
+  for (int k = 0; k < 20; ++k) {
+    rammp::curb::ExecMeasure m;
+    const double yaw = any(-3.0, 3.0);
+    m.forward = Vec2d(std::cos(yaw), std::sin(yaw));
+    m.attitude_deg = Vec2d(any(-6.0, 6.0), any(-6.0, 6.0));
+    const Vec3d known(any(-90.0, 90.0), any(-90.0, 90.0), any(0.0, 30.0));
+    m.frame = rammp::curb::chassis_frame_from(Vec3d(m.forward.x(), m.forward.y(), 0.0),
+                                              deg_to_rad(m.attitude_deg.x()),
+                                              deg_to_rad(m.attitude_deg.y()), known, Vec3d());
+    m.origin_xy = Vec2d(known.x(), known.y());
+    m.speed_cm_s = any(-9.0, 9.0);
+    m.seat.valid = true;
+    m.seat.pivot = Vec2d(any(-20.0, 20.0), 30.0);
+    m.seat.pitch_rad = any(-0.2, 0.2);
+    std::vector<Vec2d> xz;
+    for (int i = 0; i < n; ++i) {
+      rammp::curb::ExecLeg &l = m.legs.emplace_back();
+      l.xz = Vec2d(any(-9.0, 9.0), any(-30.0, -9.0));
+      l.lag_x = any(-9.0, 9.0);
+      l.hip_turn_per_cm_x = Vec2d(any(-1.0, 1.0), any(-1.0, 1.0));
+      xz.push_back(l.xz);
+      m.probes.push_back({.leg = i, .ahead_cm = any(-30.0, 30.0)});
+    }
+    const rammp::curb::ExecMeasure t = rammp::curb::turned_about(m);
+    const rammp::curb::ChassisFrame again = rammp::curb::chassis_frame_from(
+        Vec3d(t.forward.x(), t.forward.y(), 0.0), deg_to_rad(t.attitude_deg.x()),
+        deg_to_rad(t.attitude_deg.y()), known, Vec3d());
+    auto same = [&](const std::string &what, const Vec3d &a, const Vec3d &b) {
+      check(text("%s: (%.3f %.3f %.3f), turned about (%.3f %.3f %.3f)", what, a.x(), a.y(), a.z(),
+                 b.x(), b.y(), b.z()),
+            (a - b).magnitude() < 1e-6);
+    };
+    same("the way it faces is the way it had its back to", m.frame.x * -1.0, t.frame.x);
+    same("its frame is what its attitude says, x", again.x, t.frame.x);
+    same("its frame is what its attitude says, y", again.y, t.frame.y);
+    same("up is up", m.frame.z, t.frame.z);
+    std::vector<Vec2d> turned_xz;
+    for (int i = 0; i < n; ++i) {
+      turned_xz.push_back(t.legs[i].xz);
+      same(text("leg %d's wheel", i),
+           m.frame.to_world(Vec3d(m.legs[i].xz.x(), model.legs[i].y, m.legs[i].xz.y())),
+           t.frame.to_world(Vec3d(t.legs[i].xz.x(), back.model.legs[i].y, t.legs[i].xz.y())));
+      const Vec2d a = m.forward * m.legs[i].lag_x, b = t.forward * t.legs[i].lag_x;
+      check(text("leg %d's lag", i), (a - b).magnitude() < 1e-9);
+      const Vec2d p = m.forward * m.probes[i].ahead_cm, q = t.forward * t.probes[i].ahead_cm;
+      check(text("leg %d's probe is where it was", i), (p - q).magnitude() < 1e-9);
+      // (Per cm forward; a centimetre forward is one back.)
+      check(text("leg %d's hips", i),
+            (m.legs[i].hip_turn_per_cm_x + t.legs[i].hip_turn_per_cm_x).magnitude() < 1e-12);
+    }
+    same("the centre of mass",
+         m.frame.to_world(model.center_of_mass_at(xz, m.seat.pivot, m.seat.pitch_rad)),
+         t.frame.to_world(back.model.center_of_mass_at(turned_xz, t.seat.pivot, t.seat.pitch_rad)));
+    check("its speed", (m.forward * m.speed_cm_s - t.forward * t.speed_cm_s).magnitude() < 1e-9);
+    rammp::curb::ExecCommand c;
+    c.drive_speed = any(0.0, 40.0);
+    c.seat_x = any(-20.0, 20.0);
+    c.leg_x.assign(n, any(-9.0, 9.0));
+    c.leg_z.assign(n, any(-30.0, -9.0));
+    c.yaw_rate = any(-0.5, 0.5);
+    const rammp::curb::ExecCommand d = rammp::curb::turned_about(c);
+    check("its commands", d.drive_speed == -c.drive_speed && d.seat_x == -c.seat_x &&
+                              d.leg_x[n - 1] == -c.leg_x[n - 1] && d.leg_z == c.leg_z &&
+                              d.yaw_rate == c.yaw_rate);
+    // The ground, near the edge and far from it.
+    const Vec2d at = Vec2d(in.terrain.edge_point.x(), in.terrain.edge_point.y()) +
+                     Vec2d(any(-60.0, 60.0), any(-60.0, 60.0));
+    check("how far past the edge", nearly_equal(back.terrain.distance_past_edge(at),
+                                                -in.terrain.distance_past_edge(at), 1e-4));
+    check("the ground", nearly_equal(back.terrain.near_side.height_at(at),
+                                     in.terrain.far_side.height_at(at), 1e-9) &&
+                            nearly_equal(back.terrain.far_side.height_at(at),
+                                         in.terrain.near_side.height_at(at), 1e-9));
+  }
+  check("down where it was up", back.terrain.step_height_cm == -in.terrain.step_height_cm &&
+                                    back.terrain.step_height_range_cm == Vec2d(-21.0, -3.0));
+  // Its legs reach as far.
+  const rammp::curb::PlanModel a(in), b(back);
+  for (int i = 0; i < n; ++i) {
+    check(text("leg %d on the other axle", i),
+          (in.model.legs[i].axle == Axle::FRONT) == (back.model.legs[i].axle == Axle::REAR));
+    for (const double x : {-4.0, 0.0, 3.0}) {
+      const Vec2d here = a.reach(i, x), there = b.reach(i, -x);
+      check(text("leg %d reaches %.2f to %.2f at %.0f, turned about %.2f to %.2f", i, here.x(),
+                 here.y(), x, there.x(), there.y()),
+            (here - there).magnitude() < 1e-3);
+    }
+    for (const double z : {-24.0, -20.0, -16.0}) {
+      check(text("leg %d's fore/aft at %.0f", i, z),
+            nearly_equal(a.corner_x(i, z), -b.corner_x(i, z), 1e-3));
+    }
+  }
+  // What the self-levelling holds.
+  rammp::curb::LevelState level;
+  level.near_bias.follow(1.0f, 1.0f);
+  level.far_bias.follow(-0.5f, 1.0f);
+  level.filtered_attitude_deg = Vec2d(1.0, -2.0);
+  const rammp::curb::LevelState turned = level.turned_about();
+  check("the near surface's bias is the far one's",
+        turned.get_bias() == Vec2d(level.get_bias().y(), level.get_bias().x()) &&
+            level.get_bias().x() != 0.0);
+  check("its attitude", turned.filtered_attitude_deg == Vec2d(-1.0, 2.0));
+}
+
+TEST_CASE("Curb.Executor.BacksOut") {
+  // The stick let go anywhere from the first wheel's lift to the last one's, and the robot sent
+  // back: it goes back over the poses it came by, to stand clear of the edge where it came from.
+  // And sent on again from a little way back, it crosses after all. A wheel that was up where the
+  // way back has it down is set down before the robot rolls on.
+  constexpr double never = std::numeric_limits<double>::max();
+  int down_first = 0;
+  for (const char *curb : {"Square", "SidewalkRises", "Oblique30", "SidewalkTwisted"}) {
+    for (const bool up : {true, false}) {
+      const rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check("planned", s.is_valid())) {
+        continue;
+      }
+      double first = s.samples.back().s, last = 0.0;
+      for (const rammp::curb::WheelPlan &w : s.wheels) {
+        first = min(first, w.s_lift_start);
+        last = max(last, w.s_lift_start);
+      }
+      for (const double part : {0.05, 0.3, 0.55, 0.8, 0.95}) {
+        for (const bool again : {false, true}) {
+          const double at = lerp(first, last, part);
+          rammp::curb::ExecDryRunOptions options;
+          options.max_seconds = 90.0;
+          options.turn_about_at_cm = {at};
+          if (again) {
+            // (S of the way back: from where the plan ends.)
+            options.turn_about_at_cm.push_back(s.samples.back().s - at + 0.2 * (at - first));
+          }
+          const std::string what = text("%s %s, sent back from %.0f cm%s", std::string(curb),
+                                        up ? "up" : "down", at, again ? " and on again" : "");
+          bool back = false;
+          std::vector<double> from(s.wheels.size());
+          double rolled = 0.0;
+          options.stick_turn = [&](double, const rammp::curb::Executor &e) {
+            const bool turned = e.is_going_back() != back;
+            back = e.is_going_back();
+            for (int i = 0; i < count(from); ++i) {
+              const rammp::curb::ExecWheel &w = e.get_wheels()[i];
+              if (turned) {
+                const bool awaited = w.state == rammp::curb::WheelState::CLEAR &&
+                                     e.get_plan().wheels[i].s_land <= e.get_s();
+                from[i] = awaited ? never : -never;
+                down_first += awaited ? 1 : 0;
+              } else if (w.state == rammp::curb::WheelState::PLANTED) {
+                from[i] = -never;
+              } else if (w.state != rammp::curb::WheelState::CLEAR && from[i] > -never) {
+                from[i] = min(from[i], e.get_s());
+                rolled = max(rolled, e.get_s() - from[i]);
+              }
+            }
+            return 0.0;
+          };
+          const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+          // (Nearly back, it is not sent on: it ends where it stands.)
+          check(
+              text("%s: it went (%d times; %s)", what, r.turned_about, r.turn_refused),
+              r.turned_about == (again ? 2 : 1) ||
+                  (r.turned_about == 1 && r.turn_refused.find("may finish") != std::string::npos));
+          check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+          check(text("%s: on its wheels all the way (%.2f cm inside them)", what,
+                     r.min_margin_level_cm),
+                r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+          check(text("%s: level (%.2f deg)", what, r.max_tilt_deg), r.max_tilt_deg <= 2.0);
+          check(text("%s: it waits for the wheels to be down (%.2f cm)", what, rolled),
+                rolled <= 0.75);
+          check(
+              text("%s: no wheel meets the edge (%.2f cm over it)", what, r.min_swing_clearance_cm),
+              r.min_swing_clearance_cm > -0.1);
+        }
+      }
+    }
+  }
+  check(text("wheels up where the way back has them down (%d)", down_first), down_first > 0);
+}
+
+TEST_CASE("Curb.Executor.BacksOutAnywhere") {
+  // Let go anywhere at all -- a wheel just down beside the edge, just off the ground, half way down
+  // -- by a robot whose mass is not in its middle, and sent back; and, in the other half, on again
+  // at once. No wheel is put down on the edge or rolled into it, and none is waited for for ever.
+  for (const char *curb : {"Square", "Oblique30"}) {
+    for (const bool up : {true, false}) {
+      rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+      in.model.center_of_mass =
+          Vec3d(in.model.center_of_mass.x() + 1.5, 1.0, in.model.center_of_mass.z());
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check("planned", s.is_valid())) {
+        continue;
+      }
+      double first = s.samples.back().s, last = 0.0;
+      for (const rammp::curb::WheelPlan &w : s.wheels) {
+        first = min(first, w.s_lift_start);
+        last = max(last, w.s_land);
+      }
+      int refused = 0, runs = 0;
+      for (double at = first; at < last; at += 1.5) {
+        rammp::curb::ExecDryRunOptions options;
+        options.dt = 1.0 / 60.0;
+        options.max_seconds = 90.0;
+        options.stick_scale = 0.9;
+        options.turn_about_at_cm = {at};
+        const bool again = runs++ % 2 == 1;
+        if (again) {
+          options.turn_about_at_cm.push_back(-1e9);
+        }
+        bool back = false, low = false;
+        options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+          for (int i = 0; i < count(e.get_wheels()) && e.is_going_back() != back; ++i) {
+            const rammp::curb::ExecWheel &w = e.get_wheels()[i];
+            const Vec3d &at_wheel = m.legs[i].wheel_world;
+            low = low || (w.state == rammp::curb::WheelState::CLEAR &&
+                          e.get_input().terrain.distance_past_edge(
+                              Vec2d(at_wheel.x(), at_wheel.y())) < e.get_plan().wheels[i].d_down &&
+                          at_wheel.z() < w.z_top - 1.0);
+          }
+          back = e.is_going_back();
+        };
+        const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+        const std::string what = text("%s %s, sent back from %.1f cm%s", std::string(curb),
+                                      up ? "up" : "down", at, again ? " and on at once" : "");
+        refused += r.turned_about == 0 ? 1 : 0;
+        check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+        check_not(what + ": a wheel half way down is not taken for one that is up", low);
+        check(text("%s: nothing waited for for long (%.1f s)", what, r.max_hold_seconds),
+              r.max_hold_seconds < 3.0);
+        check(text("%s: no wheel meets the edge (%.2f cm over it)", what, r.min_swing_clearance_cm),
+              r.min_swing_clearance_cm > -0.05);
+        check(text("%s: on its wheels all the way (%.2f cm inside them)", what,
+                   r.min_margin_level_cm),
+              r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+      }
+      check(text("%s %s: sent back from nearly anywhere (not from %d of %d)", std::string(curb),
+                 up ? "up" : "down", refused, runs),
+            5 * refused < runs);
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.BacksOutOffPlan") {
+  // Sent back on graded ground that is a few mm off where it was found, the stick held part way, the
+  // speed measured or not: a lift that waits on a slow robot's chassis to rise is not given up on, a
+  // wheel set down first that waits on the chassis to come down is not waited for, and one up as far
+  // as it goes does not keep the robot from being sent back.
+  struct Ground {
+    double step, approach;
+    Vec2d near_deg, far_deg; // (towards the curb and along it)
+    double stick;
+    Vec2d off;
+  };
+  int runs = 0, refused = 0;
+  for (const Ground &g :
+       {Ground{-7.58, -9.6, Vec2d(2.7, -3.5), Vec2d(-3.2, 3.1), 0.38, Vec2d(0.41, 0.06)},
+        Ground{-14.29, 0.0, Vec2d(-1.4, -0.7), Vec2d(0.0, -2.4), 0.9, Vec2d(-0.47, -0.38)},
+        Ground{-11.2, 22.8, Vec2d(1.2, -2.3), Vec2d(-1.1, -0.8), 0.35, Vec2d(0.64, 0.92)},
+        Ground{8.0, 12.0, Vec2d(-2.0, 1.0), Vec2d(3.0, -1.0), 0.35, Vec2d(-0.4, 0.5)}}) {
+    const double a = deg_to_rad(g.approach);
+    const Vec2d nrm(cos(a), sin(a)), edge(-nrm.y(), nrm.x());
+    const auto graded = [&](const Vec2d &deg) {
+      return nrm * tan(deg_to_rad(deg.x())) + edge * tan(deg_to_rad(deg.y()));
+    };
+    // (Standing on it as it does on the flat.)
+    rammp::curb::PlannerInput in = plan_robot();
+    in.terrain = plan_terrain(g.step, g.approach, graded(g.near_deg), graded(g.far_deg));
+    const Vec2d grade = in.terrain.near_side.gradient;
+    in.attitude_deg = Vec2d(rad_to_deg(atan(grade.x())),
+                            rad_to_deg(atan2(grade.y(), std::sqrt(1.0 + grade.x() * grade.x()))));
+    in.origin_z = kPlanStandCm * std::sqrt(1.0 + dot(grade, grade));
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check(text("planned (%s)", s.summary), s.is_valid())) {
+      continue;
+    }
+    double first = s.samples.back().s, last = 0.0;
+    for (const rammp::curb::WheelPlan &w : s.wheels) {
+      first = min(first, w.s_lift_start);
+      last = max(last, w.s_land);
+    }
+    for (double at = first; at < last; at += 1.7) {
+      rammp::curb::ExecDryRunOptions options;
+      options.dt = 1.0 / 60.0;
+      options.max_seconds = 120.0;
+      options.stick_scale = g.stick;
+      options.true_offset_cm = g.off;
+      options.turn_about_at_cm = {at};
+      if (runs % 2 == 1) {
+        options.turn_about_at_cm.push_back(-1e9);
+      }
+      if (runs % 5 == 4) {
+        options.mismeasure = [](rammp::curb::ExecMeasure &m, const Executor &, double) {
+          m.speed_valid = false;
+        };
+      }
+      ++runs;
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      const std::string what = text("a %.1f cm step at %.0f deg, sent back from %.1f cm (run %d)",
+                                    g.step, g.approach, at, runs);
+      refused += r.turned_about == 0 ? 1 : 0;
+      check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+      check(text("%s: nothing waited for for long (%.1f s)", what, r.max_hold_seconds),
+            r.max_hold_seconds < 3.0);
+      check(text("%s: no wheel meets the edge (%.2f cm over it)", what, r.min_swing_clearance_cm),
+            r.min_swing_clearance_cm > -0.05);
+      check(
+          text("%s: on its wheels all the way (%.2f cm inside them)", what, r.min_margin_level_cm),
+          r.min_margin_level_cm >= 0.4 * in.tuning.min_stability_margin);
+    }
+  }
+  check(text("sent back from nearly anywhere (not from %d of %d)", refused, runs),
+        4 * refused < runs);
+}
+
+TEST_CASE("Curb.Executor.BacksOutOnceLevel") {
+  // Let go while it is still levelling in from a tilted stance with its front corners up: it is
+  // level first, and its base turns no faster for it.
+  Terrain t = plan_scenario("RoadFalls", true);
+  const rammp::curb::PlannerInput in = fronts_up(tilted_stance(plan_on(t), 2.0, 4.0), 14.0);
+  const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+  if (!check(text("planned (%s)", s.summary), s.is_valid())) {
+    return;
+  }
+  for (const double at : {0.5, 5.0, 15.0}) {
+    rammp::curb::ExecDryRunOptions options;
+    options.max_seconds = 90.0;
+    options.turn_about_at_cm = {at};
+    bool level = true;
+    options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+      level =
+          level && (!e.is_going_back() || abs(m.attitude_deg.x()) + abs(m.attitude_deg.y()) < 1.5);
+    };
+    const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+    const std::string what = text("let go at %.1f cm, levelling in", at);
+    check(text("%s: done (%s; %s)", what, r.fault_why, r.turn_refused), r.done && !r.faulted);
+    check(what + ": sent back once it was level", level);
+    check(text("%s: the base turned at most %.2f deg/s (TiltRateDegPerSec %.1f)", what,
+               r.max_level_in_turn_deg_s, in.tuning.tilt_rate_deg_per_sec),
+          r.max_level_in_turn_deg_s <= in.tuning.tilt_rate_deg_per_sec * 1.05);
+  }
+}
+
+TEST_CASE("Curb.Executor.BacksOutIntoItsStance") {
+  // From a drive stance with the front corners up, carried so over the edge, and sent back anywhere
+  // on the way, the robot ends in that stance again: the corners it never set down, or has set down
+  // since, are up in it.
+  int held = 0;
+  for (const char *curb : {"Square", "Oblique30"}) {
+    for (const bool up : {true, false}) {
+      rammp::curb::PlannerInput in = fronts_up(plan_on(plan_scenario(curb, up)), 14.0);
+      rammp::curb::FinishStance &f = in.finish;
+      f.valid = true;
+      for (int i = 0; i < count(in.legs); ++i) {
+        const bool front = in.model.legs[i].axle == Axle::FRONT;
+        f.lift.push_back(front);
+        f.lift_z.push_back(front ? in.legs[i].measured.y() : 0.0);
+      }
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check(text("planned (%s)", s.summary), s.is_valid())) {
+        continue;
+      }
+      held += s.wheels[kPlanFl].held_from_start ? 1 : 0;
+      double last = 0.0;
+      for (const rammp::curb::WheelPlan &w : s.wheels) {
+        last = max(last, w.s_lift_start);
+      }
+      int back = 0;
+      for (double at = s.level_from_s + 5.0; at < last; at += 10.0) {
+        rammp::curb::ExecDryRunOptions options;
+        options.max_seconds = 90.0;
+        options.turn_about_at_cm = {at};
+        const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+        const std::string what = text("%s %s, the front corners up, sent back from %.0f cm",
+                                      std::string(curb), up ? "up" : "down", at);
+        back += r.turned_about;
+        check(text("%s: done, no fault (%s, %s)", what, rammp::curb::exec_phase_name(r.end_phase),
+                   r.fault_why),
+              r.done && !r.faulted);
+        check(text("%s: on its wheels all the way (%.2f cm inside them)", what,
+                   r.min_margin_level_cm),
+              r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+      }
+      check(text("%s %s: sent back (%d times)", std::string(curb), up ? "up" : "down", back),
+            back > 3);
+    }
+  }
+  check("a crossing whose front corners were never set down before it", held > 0);
+}
+
+TEST_CASE("Curb.Executor.BacksOutSeated") {
+  // With a seat that is moved to keep the robot standing: back it goes where it was on the way in,
+  // whichever landings a lift waited for with it there.
+  for (const char *curb : {"Square", "Oblique30"}) {
+    rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, true));
+    in.tuning.leg_speed = 60.0f;
+    in.tuning.leg_acceleration = 800.0f;
+    in.tuning.center_shift_speed = 45.0f;
+    rammp::curb::ModelSeat &seat = in.model.seat;
+    seat.has = true;
+    seat.zero_pivot = Vec2d(0.0, 30.0);
+    seat.mechanism_mass_kg = 5.0;
+    seat.payload_mass_kg = 40.0;
+    seat.payload_offset = Vec2d(0.0, 40.0);
+    seat.height_cm = 40.0;
+    seat.x_range = Vec2d(-20.0, 27.0);
+    seat.shift_speed_cm_s = 30.0;
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check(text("planned (%s)", s.summary), s.is_valid())) {
+      continue;
+    }
+    double first = s.samples.back().s, last = 0.0;
+    for (const rammp::curb::WheelPlan &w : s.wheels) {
+      first = min(first, w.s_lift_start);
+      last = max(last, w.s_lift_start);
+    }
+    for (const double part : {0.05, 0.3, 0.55, 0.8, 0.95}) {
+      const double at = lerp(first, last, part);
+      rammp::curb::ExecDryRunOptions options;
+      options.max_seconds = 90.0;
+      options.turn_about_at_cm = {at};
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      const std::string what = text("%s up, seated, sent back from %.0f cm", std::string(curb), at);
+      check(text("%s: it went (%s)", what, r.turn_refused), r.turned_about == 1);
+      check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+      check(
+          text("%s: on its wheels all the way (%.2f cm inside them)", what, r.min_margin_level_cm),
+          r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+    }
+  }
+}
+
 TEST_CASE("Curb.Executor.TerrainOff5cm") {
   // The far surface 5 cm off: the traces ahead see it before any wheel reaches it, and the crossing
   // faults -- "terrain not as detected" -- the robot braked to rest short of every window, upright;
@@ -5831,6 +6285,12 @@ TEST_CASE("Curb.Executor.StickPause") {
         check(text("%s: stopped within its braking distance (%.1f cm, %.1f allowed)", how,
                    r.paused_travel_cm, braking),
               r.paused_travel_cm <= braking);
+        // (Down a curb, the leg or its arm would come down on the edge. One on its way down when
+        // the stick is let go is braked at the leg's acceleration, its servo a little behind.)
+        const double let_down = t.leg_speed * t.leg_speed / (2.0 * t.leg_acceleration) + 2.0;
+        check(text("%s: no wheel in the air let down meanwhile (%.2f cm, %.1f allowed)", how,
+                   r.let_down_cm, let_down),
+              r.let_down_cm <= let_down);
         if (failing()) {
           for (const std::string &l : r.log) {
             note(text("%s log: %s", how, l));
@@ -5866,6 +6326,38 @@ TEST_CASE("Curb.Executor.StickPause") {
                     text("%s, held low, let go at %.0f cm", what, at));
         }
       }
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.LongPause") {
+  // Let go for as long as the rider likes, anywhere from the first lift to the last landing: a
+  // wheel on its way up whose leg is at its limit waits for the chassis to rise with the robot's
+  // going on, and that is no lift that failed.
+  for (const bool up : {true, false}) {
+    const rammp::curb::PlannerInput in = plan_on(plan_scenario("SidewalkTwisted", up));
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check("planned", s.is_valid())) {
+      continue;
+    }
+    double first = s.samples.back().s, last = 0.0;
+    for (const rammp::curb::WheelPlan &w : s.wheels) {
+      first = min(first, w.s_lift_start);
+      last = max(last, w.s_land);
+    }
+    for (double at = first; at < last; at += 3.0) {
+      rammp::curb::ExecDryRunOptions o;
+      o.pause_at_travel_cm = at;
+      o.pause_seconds = 12.0;
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, o);
+      check(text("SidewalkTwisted %s, let go at %.0f cm for 12 s: crosses (%s)", up ? "up" : "down",
+                 at, r.fault_why),
+            r.done && !r.faulted);
+      // (Let go as it was being set down just past the edge, a wheel waits over it for the robot to
+      // go on.)
+      check(text("SidewalkTwisted %s, let go at %.0f cm: no wheel on the edge (%.2f cm over it)",
+                 up ? "up" : "down", at, r.min_swing_clearance_cm),
+            r.min_swing_clearance_cm > -0.05 && r.into_terrain == 0);
     }
   }
 }

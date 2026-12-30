@@ -29,10 +29,10 @@ constexpr double kStickDt = 1.0 / 60.0;
 
 /** The gate held at (Forward, Turn, Strafe) for Seconds; its last reading. */
 StickIntent stick_hold(StickGate &gate, const StickSpec &s, double forward, double turn,
-                       double strafe, double seconds) {
+                       double strafe, double seconds, bool at_rest = false) {
   StickIntent out = gate.get_intent();
   for (int i = round_to_int(seconds / kStickDt); i > 0; --i) {
-    out = gate.step(s, forward, turn, strafe, kStickDt);
+    out = gate.step(s, forward, turn, strafe, kStickDt, false, at_rest);
   }
   return out;
 }
@@ -192,7 +192,7 @@ const char *stick_action_name(StickAction action) {
 StickDecision stick_decides(const std::string &what, StickGate &gate, const StickSpec &s,
                             double forward, double turn, double strafe, double seconds,
                             const StickStage &stage, StickAction want, const char *says = nullptr) {
-  stick_hold(gate, s, forward, turn, strafe, seconds);
+  stick_hold(gate, s, forward, turn, strafe, seconds, stage.at_rest);
   const StickDecision d = rammp::curb::decide_stick(s, gate, stage);
   check_equal(text("%s: %s (%s)", what, stick_action_name(d.action), d.why),
               std::string(stick_action_name(d.action)), std::string(stick_action_name(want)));
@@ -285,7 +285,7 @@ TEST_CASE("Curb.Stick.Decide") {
   // Crossing: back and sideways pause, never cancel, however long.
   gate.reset();
   stick_decides("crossing, held back 5 s", gate, s, -0.8, 0.0, 0.0, 5.0, crossing,
-                StickAction::PAUSE, "cannot back out");
+                StickAction::PAUSE, "once the robot stands");
   gate.reset();
   stick_decides("crossing, pushed to the side 5 s", gate, s, 0.0, 0.8, 0.0, 5.0, crossing,
                 StickAction::PAUSE, "steering is locked");
@@ -327,7 +327,7 @@ TEST_CASE("Curb.Stick.FinishInPlace") {
                 StickAction::PAUSE, "steering is locked");
   gate.reset();
   stick_decides("short of it, back 5 s", gate, s, -0.8, 0.0, 0.0, 5.0, crossing, StickAction::PAUSE,
-                "cannot back out");
+                "once the robot stands");
   gate.reset();
   stick_decides("short of it, forward", gate, s, 0.6, 0.0, 0.0, 0.2, crossing, StickAction::GO);
 
@@ -505,6 +505,17 @@ TEST_CASE("Curb.Stick.HandBack") {
                    rammp::curb::stick_intent_name(gate.get_intent())),
               hand_back_waits(gate));
   }
+  // The same after a way back out of a crossing, where the stick is read the other way round and
+  // held back is what brought it there: from the end of its travel to the centre band.
+  for (const double forward : {-0.8, -0.2, -0.11, -0.05, 0.0, 0.05}) {
+    gate.reset();
+    stick_hold(gate, s, -forward, 0.0, 0.0, 0.5);
+    check_equal(text("backed out, the stick at %+.2f: waits", forward),
+                hand_back_waits(gate, true, forward, 0.1), forward < -0.1);
+  }
+  gate.reset();
+  stick_hold(gate, s, -0.8, 0.0, 0.0, 0.5);
+  check("backed out, the stick forward: waits", hand_back_waits(gate, true, 0.8, 0.1));
   // From back, let go: the wait over.
   gate.reset();
   stick_hold(gate, s, -0.8, 0.0, 0.0, 1.0);
@@ -537,4 +548,69 @@ TEST_CASE("Curb.Stick.HoldTimeout") {
   check(text("held again 2.5 s: 5.5, past a 5 s timeout (%.3f)", seconds), seconds > 5.0);
   run(false, false, kStickDt);
   check_equal("the hold over: 0", seconds, 0.0);
+}
+
+TEST_CASE("Curb.Stick.BackOut") {
+  // A wheel has begun to cross: held back, once the robot stands, it goes back out of the crossing;
+  // there the stick is read the other way round, and held forward sends it on over the curb again.
+  StickSpec s;
+  StickStage crossing = stick_stage_of(true, true, true, true);
+  StickStage standing = crossing;
+  standing.can_turn_about = true;
+  StickStage rolling = standing;
+  rolling.at_rest = false;
+  StickGate gate;
+  stick_decides("rolling, held back 3 s", gate, s, -0.8, 0.0, 0.0, 3.0, rolling, StickAction::PAUSE,
+                "once the robot stands");
+  gate.reset();
+  stick_decides("a wheel on its way down, held back 3 s", gate, s, -0.8, 0.0, 0.0, 3.0, crossing,
+                StickAction::PAUSE, "once the robot stands");
+  gate.reset();
+  stick_decides("standing, held back 0.4 s", gate, s, -0.8, 0.0, 0.0, 0.4, standing,
+                StickAction::PAUSE, "more to back out");
+  stick_decides("standing, held back 0.8 s", gate, s, -0.8, 0.0, 0.0, 0.4, standing,
+                StickAction::TURN_ABOUT, "back out");
+  // Pulled back to stop, it does not set off backward the moment it stands: from then the stick is
+  // held back as long again.
+  gate.reset();
+  stick_decides("rolling, held back 2 s", gate, s, -0.8, 0.0, 0.0, 2.0, rolling, StickAction::PAUSE,
+                "once the robot stands");
+  stick_decides("at rest for 0.4 s, still held back", gate, s, -0.8, 0.0, 0.0, 0.4, standing,
+                StickAction::PAUSE, "more to back out");
+  stick_decides("at rest for 0.8 s, still held back", gate, s, -0.8, 0.0, 0.0, 0.4, standing,
+                StickAction::TURN_ABOUT, "back out");
+  // Nor at a touch less than takes it forward.
+  gate.reset();
+  stick_decides("a touch back, 3 s", gate, s, -0.2, 0.0, 0.0, 3.0, standing, StickAction::PAUSE,
+                "more to back out");
+  gate.reset();
+  stick_decides("standing, let go", gate, s, 0.0, 0.0, 0.0, 3.0, standing, StickAction::PAUSE,
+                "push the stick forward");
+  s.back_out = false;
+  gate.reset();
+  stick_decides("not to back out, held back 3 s", gate, s, -0.8, 0.0, 0.0, 3.0, standing,
+                StickAction::PAUSE, "push forward to finish");
+  s.back_out = true;
+
+  // Going back: read with its forward the other way round.
+  StickStage back = standing;
+  back.going_back = true;
+  auto pulled = [](double forward) { return -forward; };
+  gate.reset();
+  const StickDecision on = stick_decides("going back, held back", gate, s, pulled(-0.6), 0.0, 0.0,
+                                         0.2, back, StickAction::GO);
+  check_equal("going back: at the share pulled", on.scale, 0.6);
+  stick_decides("going back, let go", gate, s, 0.0, 0.0, 0.0, 1.0, back, StickAction::PAUSE,
+                "pull the stick back to go on back");
+  stick_decides("going back, forward 0.1 s", gate, s, pulled(0.8), 0.0, 0.0, 0.1, back,
+                StickAction::PAUSE, "once the robot is at rest");
+  stick_decides("going back, forward 0.2 s", gate, s, pulled(0.8), 0.0, 0.0, 0.1, back,
+                StickAction::TURN_ABOUT, "on over the curb");
+  // Where it can end where it stands, let go it does, as going forward.
+  back.rear_can_land = true;
+  gate.reset();
+  stick_decides("nearly back, let go 0.3 s", gate, s, 0.0, 0.0, 0.0, 0.3, back, StickAction::PAUSE,
+                "it ends where the robot stands");
+  stick_decides("nearly back, let go 0.6 s", gate, s, 0.0, 0.0, 0.0, 0.3, back,
+                StickAction::FINISH_IN_PLACE);
 }
