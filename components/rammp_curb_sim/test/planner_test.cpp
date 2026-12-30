@@ -3975,6 +3975,237 @@ TEST_CASE("Curb.Executor.OneWheelOnAStrip") {
   }
 }
 
+namespace {
+/** A crossing steered out of, on its wheels, off the edge and into nothing all the way. */
+void expect_steered_well(const std::string &what, const rammp::curb::ExecDryRunResult &r,
+                         const Tuning &t) {
+  check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+  check(text("%s: %.2f cm inside its wheels at the least", what, r.min_margin_level_cm),
+        r.min_margin_level_cm >= t.min_live_stability_margin_cm);
+  check(text("%s: %.2f cm inside them sideways", what, r.min_turn_margin_cm),
+        r.min_turn_margin_cm >= t.min_live_stability_margin_cm);
+  check(text("%s: every wheel on the far side %.2f cm from the edge or more", what,
+             r.min_far_edge_room_cm),
+        r.min_far_edge_room_cm > 1.0);
+  check(text("%s: the turn told changes by %.0f deg/s^2 at the most", what, r.max_yaw_accel_deg_s2),
+        r.max_yaw_accel_deg_s2 <= t.steer_out_accel_deg_per_sec2 * 1.01);
+  check(text("%s: it pushes the robot sideways by %.1f cm/s^2 at the most", what,
+             r.max_turn_push_cm_s2),
+        r.max_turn_push_cm_s2 <= rammp::curb::kSteerSideAccelCmS2 * 1.1);
+}
+} // namespace
+
+TEST_CASE("Curb.Executor.SteersOut") {
+  // The stick to one side: the robot keeps the heading it was planned at until every wheel is down
+  // on the far side or clear on its way there, then turns that way, and is done about as soon as
+  // straight on, still turning.
+  for (const char *curb : {"Square", "Oblique30", "ObliqueNeg30", "SidewalkTwisted"}) {
+    for (const bool up : {true, false}) {
+      const rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check("planned", s.is_valid())) {
+        continue;
+      }
+      const std::string where = text("%s %s", std::string(curb), up ? "up" : "down");
+      const rammp::curb::ExecDryRunResult straight =
+          exec_disturbed(where + ", straight on", in, s, rammp::curb::ExecDryRunOptions());
+      check(text("%s: it can steer %.2f s before it is done", where,
+                 straight.seconds - straight.can_steer_at),
+            straight.can_steer_at > 0.0 && straight.seconds - straight.can_steer_at > 1.0);
+      check_equal(where + ": straight on, it turns nowhere", straight.turned_deg, 0.0);
+      for (const double turn : {1.0, -1.0, 0.4}) {
+        const std::string what = text("%s, the stick %+.1f", where, turn);
+        rammp::curb::ExecDryRunOptions options;
+        bool held = true, up_and_clear = true;
+        double ahead = 0.0;
+        options.stick_turn = [&](double, const Executor &e) {
+          const bool turned = dot(e.get_heading(), s.heading) <= 1.0 - 1e-12;
+          held = held && (e.can_steer() || !turned);
+          for (const rammp::curb::ExecWheel &w : e.get_wheels()) {
+            if (turned && w.plane != 1) {
+              up_and_clear = up_and_clear && w.state == rammp::curb::WheelState::CLEAR;
+              ahead = max(ahead, e.get_s() - w.s_land_planned);
+            }
+          }
+          return turn;
+        };
+        const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+        expect_steered_well(what, r, in.tuning);
+        check(what + ": on its heading until it can steer", held);
+        check(what + ": every wheel still up then is clear of the ground", up_and_clear);
+        check(text("%s: the plan's poses wait for them (%.1f cm ahead)", what, ahead), ahead < 1.5);
+        check(text("%s: turned %+.1f deg", what, r.turned_deg),
+              r.turned_deg * turn > 0.0 && abs(r.turned_deg) > 20.0 * abs(turn));
+        check(text("%s: still turning as it is done (%+.1f deg/s)", what, r.final_yaw_rate_deg_s),
+              r.final_yaw_rate_deg_s * turn > 5.0 * abs(turn));
+        check(text("%s: done %.2f s after it would be straight on", what,
+                   r.seconds - straight.seconds),
+              r.seconds < straight.seconds + rammp::curb::kSteerFinishSeconds + 0.5);
+      }
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.SteersOutAndOn") {
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+  if (!check("planned", s.is_valid())) {
+    return;
+  }
+  double open_from = -1.0;
+  auto since_open = [&open_from](double time, const Executor &e) {
+    open_from = open_from < 0.0 && e.can_steer() ? time : open_from;
+    return open_from < 0.0 ? -1.0 : time - open_from;
+  };
+  {
+    // The stick straight again: it turns no further, and holds the heading it then has.
+    rammp::curb::ExecDryRunOptions options;
+    options.stick_turn = [&](double time, const Executor &e) {
+      const double t = since_open(time, e);
+      return t >= 0.0 && t < 0.5 ? 1.0 : 0.0;
+    };
+    const rammp::curb::ExecDryRunResult r = exec_disturbed("a turn, then straight", in, s, options);
+    expect_steered_well("a turn, then straight", r, in.tuning);
+    check(text("turned %.1f deg, and no longer turning (%.2f deg/s)", r.turned_deg,
+               r.final_yaw_rate_deg_s),
+          r.turned_deg > 5.0 && r.turned_deg < 20.0 && abs(r.final_yaw_rate_deg_s) < 0.5);
+    check(text("on the heading it holds (%.2f deg off)", r.held_heading_off_deg),
+          r.held_heading_off_deg < 1.0);
+  }
+  {
+    // Hard over and hardly forward: it does not come round to face the edge, and is done all the
+    // same.
+    open_from = -1.0;
+    rammp::curb::ExecDryRunOptions options;
+    options.stick_scale_steering = 0.3;
+    options.stick_turn = [](double, const Executor &) { return 1.0; };
+    const rammp::curb::ExecDryRunResult r = exec_disturbed("hard over, slowly", in, s, options);
+    expect_steered_well("hard over, slowly", r, in.tuning);
+    check(text("turned %.1f deg, no further than along the edge", r.turned_deg),
+          r.turned_deg > 45.0 && r.turned_deg < 90.0);
+    options.stick_turn = nullptr;
+    const rammp::curb::ExecDryRunResult straight =
+        exec_disturbed("straight on, slowly", in, s, options);
+    check(text("done in %.1f s, straight on in %.1f", r.seconds, straight.seconds),
+          r.seconds < straight.seconds + 2.0);
+  }
+  {
+    // Wheels that slip in the turn, and turn it further than told.
+    for (const double share : {0.5, 1.3}) {
+      rammp::curb::ExecDryRunOptions options;
+      options.yaw_share = share;
+      options.stick_turn = [](double, const Executor &) { return -1.0; };
+      const std::string what = text("turning %.0f %% of what it is told", 100.0 * share);
+      expect_steered_well(what, exec_disturbed(what, in, s, options), in.tuning);
+    }
+  }
+  {
+    // Let go on the way: the turn stops with the robot, and goes on with it.
+    rammp::curb::ExecDryRunOptions options;
+    options.pause_at_travel_cm = 1e9;
+    options.pause_seconds = 2.0;
+    const rammp::curb::ExecDryRunResult first = rammp::curb::exec_dry_run(in, s, options);
+    options.pause_at_travel_cm = first.done_at_cm - 45.0;
+    options.stick_turn = [](double, const Executor &) { return 1.0; };
+    const rammp::curb::ExecDryRunResult r = exec_disturbed("paused in the turn", in, s, options);
+    expect_steered_well("paused in the turn", r, in.tuning);
+    check(text("at rest for %.2f s", r.paused_rest_seconds), r.paused_rest_seconds > 0.5);
+    check(text("the turn at rest with it (%.2f deg/s)", r.yaw_paused_deg_s),
+          r.yaw_paused_deg_s < 1e-6);
+    check(text("it had begun to turn (%.2f s in)", r.can_steer_at), r.can_steer_at > 0.0);
+  }
+  {
+    // Hardly forward, and hard over to the side that brings a wheel round to the edge again.
+    for (const char *curb : {"Oblique30", "ObliqueNeg30", "Square"}) {
+      const rammp::curb::PlannerInput down = plan_on(plan_scenario(curb, false));
+      const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(down);
+      for (const double turn : {1.0, -1.0}) {
+        rammp::curb::ExecDryRunOptions options;
+        options.max_seconds = 90.0;
+        options.stick_scale_steering = 0.2;
+        options.stick_turn = [&](double, const Executor &) { return turn; };
+        const std::string what =
+            text("%s down, crept over, the stick %+.0f", std::string(curb), turn);
+        expect_steered_well(what, exec_disturbed(what, down, plan, options), down.tuning);
+      }
+    }
+  }
+  {
+    // A base that comes slowly to what it is told turns on for a while: its heading is not held
+    // before it is done with that.
+    const rammp::curb::PlannerInput down = plan_on(plan_scenario("Square", false));
+    const rammp::curb::CurbSchedule plan = rammp::curb::plan_crossing(down);
+    for (const double lag : {0.15, 0.35, 0.5}) {
+      open_from = -1.0;
+      rammp::curb::ExecDryRunOptions options;
+      options.drive_lag = lag;
+      options.stick_scale_steering = 0.3;
+      options.stick_turn = [&](double time, const Executor &e) {
+        const double t = since_open(time, e);
+        return t >= 0.0 && t < 1.0 ? 1.0 : 0.0;
+      };
+      const std::string what = text("a turn, then straight, the base %.2f s behind", lag);
+      expect_steered_well(what, exec_disturbed(what, down, plan, options), down.tuning);
+    }
+  }
+  {
+    // A base that turns by itself, the stick let go: it is not followed round, back to the edge.
+    for (const double drift : {15.0, -20.0, 30.0}) {
+      open_from = -1.0;
+      rammp::curb::ExecDryRunOptions options;
+      options.yaw_drift_deg_s = drift;
+      options.stick_turn = [&](double time, const Executor &e) {
+        const double t = since_open(time, e);
+        return t >= 0.0 && t < 0.4 ? (drift > 0.0 ? 1.0 : -1.0) : 0.0;
+      };
+      const std::string what = text("a base that turns by itself at %+.0f deg/s", drift);
+      const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+      check(text("%s: done, or a fault for its heading (%s)", what, r.fault_why),
+            r.done || mentions(r.fault_why, "the heading turned"));
+      check(text("%s: turned %.0f deg", what, r.turned_deg), abs(r.turned_deg) < 35.0);
+      check(text("%s: every wheel on the far side %.2f cm from the edge or more", what,
+                 r.min_far_edge_room_cm),
+            r.min_far_edge_room_cm > 1.0);
+    }
+  }
+  {
+    // Nor where the rider holds the stick a little against it, creeping -- or it turns the other way
+    // than it is told.
+    for (const double against : {-24.0, 20.0, 0.0}) {
+      open_from = -1.0;
+      rammp::curb::ExecDryRunOptions options;
+      options.stick_scale_steering = 0.1;
+      options.yaw_drift_deg_s = against;
+      options.yaw_share = against == 0.0 ? -1.0 : 1.0;
+      const double turn = against == 0.0 ? 1.0 : (against > 0.0 ? -0.3 : 0.3);
+      options.stick_turn = [&](double time, const Executor &e) {
+        return since_open(time, e) >= 0.0 ? turn : 0.0;
+      };
+      const std::string what =
+          text("a base that turns by itself at %+.0f deg/s, told to turn %+.1f of its most the "
+               "other way",
+               against, turn);
+      const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+      check(text("%s: done, or a fault for its heading (%s)", what, r.fault_why),
+            r.done || mentions(r.fault_why, "the heading turned"));
+      check(text("%s: every wheel on the far side %.2f cm from the edge or more", what,
+                 r.min_far_edge_room_cm),
+            r.min_far_edge_room_cm > 1.0);
+    }
+  }
+  {
+    // Told not to, it never can.
+    rammp::curb::PlannerInput locked = in;
+    locked.tuning.steer_out_deg_per_sec = 0.0f;
+    rammp::curb::ExecDryRunOptions options;
+    options.stick_turn = [](double, const Executor &) { return 1.0; };
+    const rammp::curb::ExecDryRunResult r = exec_disturbed("steering locked", locked, s, options);
+    check("steering locked: done", r.done);
+    check_equal("steering locked: turned nowhere", r.turned_deg, 0.0);
+    check("steering locked: it never can", r.can_steer_at < 0.0);
+  }
+}
+
 TEST_CASE("Curb.Executor.TerrainOff5cm") {
   // The far surface 5 cm off: the traces ahead see it before any wheel reaches it, and the crossing
   // faults -- "terrain not as detected" -- the robot braked to rest short of every window, upright;

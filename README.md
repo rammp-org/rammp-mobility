@@ -244,6 +244,16 @@ one. `plan()` puts it to two tests, and refuses one that fails either, saying wh
 
 What the robot then meets that the model did not have is the executor's to see, whoever planned.
 
+**The rider's stick** goes to the executor each tick: `Executor::set_operator()` takes the share
+of the plan's speed asked for, a pause, and how far to the side the stick is. The heading is held
+until every wheel is down on the far side, or up and clear on its way there
+(`Executor::can_steer()`). From then on the robot turns as asked, by up to
+`Tuning::steer_out_deg_per_sec` (30), a wheel still in the air coming down where the turn takes
+it. It turns slower, or not, where it would bring a wheel back to the edge or the robot near tipping
+sideways. `ExecCommand::yaw_rate` is what the base has to follow then.
+[`stick.hpp`](components/rammp_curb/include/rammp_curb/stick.hpp) makes these of a joystick's two
+axes.
+
 ## Watching a crossing
 
 The executor's checks are parts of their own, for whatever else takes a robot over a
