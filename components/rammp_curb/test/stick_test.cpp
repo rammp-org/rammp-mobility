@@ -420,6 +420,62 @@ TEST_CASE("Curb.Stick.FinishInPlace") {
   }
 }
 
+TEST_CASE("Curb.Stick.Steer") {
+  using rammp::curb::decide_stick;
+  using rammp::curb::StickAction;
+  using rammp::curb::StickDecision;
+  using rammp::curb::StickStage;
+  const StickSpec s;
+  auto read = [&s](StickGate &gate, double forward, double turn, bool steering) {
+    return gate.step(s, forward, turn, 0.0, kStickDt, steering);
+  };
+  // Where the crossing cannot steer, forward and hard over is to one side, and asks for no turn.
+  StickGate gate;
+  stick_is("forward and hard over, steering locked", read(gate, 0.5, 0.87, false),
+           StickIntent::SIDEWAYS);
+  check_equal("no turn asked", gate.get_turn(), 0.0);
+  // Where it can, that is forward, as far as it is forward, and a turn: none within the release
+  // share, and all of it at the end of the stick's travel, the same to either side.
+  gate.reset();
+  stick_is("forward and hard over, steering", read(gate, 0.5, 0.87, true), StickIntent::FORWARD);
+  check_equal("the share asked", gate.get_scale(), 0.5);
+  check("the turn asked", abs(gate.get_turn() - ((0.87 - 0.15) / 0.85)) < 1e-6);
+  read(gate, 0.5, -0.87, true);
+  check("to the left", abs(gate.get_turn() - (-(0.87 - 0.15) / 0.85)) < 1e-6);
+  read(gate, 0.9, 0.14, true);
+  check_equal("a hand a little off straight asks for none", gate.get_turn(), 0.0);
+  read(gate, 0.5, 1.0, true);
+  check("all the way", abs(gate.get_turn() - (1.0)) < 1e-6);
+  // To the side alone it is not forward.
+  gate.reset();
+  stick_is("to the side alone", read(gate, 0.0, 1.0, true), StickIntent::SIDEWAYS);
+
+  StickStage stage;
+  stage.legs_moved = stage.crossing = stage.levelled = true;
+  auto decide = [&](double forward, double turn) {
+    StickGate g;
+    for (int i = 0; i < 60; ++i) {
+      g.step(s, forward, turn, 0.0, kStickDt, stage.can_steer);
+    }
+    return decide_stick(s, g, stage);
+  };
+  StickDecision d = decide(0.9, 0.4);
+  check("locked: goes on, with no turn", d.action == StickAction::GO && d.turn == 0.0);
+  stage.can_steer = true;
+  d = decide(0.6, 0.8);
+  check("steering: goes on, turning", d.action == StickAction::GO && d.turn > 0.7);
+  check_equal("at its share", d.scale, 0.6);
+  d = decide(0.0, 1.0);
+  check(text("to the side alone it pauses, saying how to turn (%s)", d.why),
+        d.action == StickAction::PAUSE && d.why.find("to turn") != std::string::npos);
+  d = decide(-0.8, 0.5);
+  check("back asks for no turn", d.action == StickAction::PAUSE && d.turn == 0.0);
+  // Finishing in place, the stick to the side turns the robot where it stands.
+  stage.rear_can_land = true;
+  d = decide(0.0, -1.0);
+  check("finishing in place, turning", d.action == StickAction::FINISH_IN_PLACE && d.turn < -0.9);
+}
+
 TEST_CASE("Curb.Stick.HandBack") {
   using rammp::curb::hand_back_needs_centre;
   using rammp::curb::hand_back_waits;
