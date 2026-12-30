@@ -8,6 +8,7 @@ if(ESP_PLATFORM)
 endif()
 
 add_library(rammp_curb
+  src/back_out.cpp
   src/check_plan.cpp
   src/curb_planner.cpp
   src/executor.cpp

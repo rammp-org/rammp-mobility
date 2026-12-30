@@ -254,6 +254,17 @@ sideways. `ExecCommand::yaw_rate` is what the base has to follow then.
 [`stick.hpp`](components/rammp_curb/include/rammp_curb/stick.hpp) makes these of a joystick's two
 axes.
 
+**Back out of a crossing.** Paused part way over, the robot can be sent back
+(`Executor::turn_about()`): it goes back over the poses it came by, to stand where it came from, at
+10 cm/s or slower, and can be sent on again on the way.
+[`back_out_plan()`](components/rammp_curb/include/rammp_curb/back_out.hpp) makes the plan for it, a
+crossing the other way that starts in the middle, and `check_plan()` judges it as it does any
+other. Where none passes, on some of the highest curbs, or where a wheel that has just landed by the
+edge does not lift clear of it from where it stands, it says so and the robot stays paused, to go on
+when it is asked to. With the stick, it is sent back by holding the stick back once it stands
+(`StickSpec::back_out`), and goes only while it is held. Nothing in here looks at what is behind the
+robot.
+
 ## Watching a crossing
 
 The executor's checks are parts of their own, for whatever else takes a robot over a
