@@ -1827,6 +1827,8 @@ private:
    */
   double s_end_ = 0.0;
   double settled_at_ = -1.0;
+  /** How long (s) the seat's command has been at its end and at rest, all else settled. */
+  double seat_sent_for_ = 0.0;
   bool logged_base_wait_ = false;
   bool logged_seat_wait_ = false;
   /**

@@ -7609,3 +7609,56 @@ TEST_CASE("Curb.DryRun.DoneWithTheSeatAtRest") {
     }
   }
 }
+
+// Catches: a crossing onto a far side only just deep enough rolling on at speed while its seat and
+// its legs settle, and off the other end of it: accepted 5 cm deeper than it needed, the front
+// wheels were 38 cm past the end when it was done. And one whose seat measures off where it is sent
+// (a linkage that sags) rolling on for ever.
+TEST_CASE("Curb.DryRun.SettlesShortOfTheFarEnd") {
+  for (const bool up : {true, false}) {
+    rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", up));
+    in.tuning.leg_speed = 60.0f;
+    in.tuning.leg_acceleration = 800.0f;
+    in.tuning.center_shift_speed = 45.0f;
+    rammp::curb::ModelSeat &seat = in.model.seat;
+    seat.has = true;
+    seat.zero_pivot = Vec2d(0.0, 30.0);
+    seat.mechanism_mass_kg = 5.0;
+    seat.payload_mass_kg = 40.0;
+    seat.payload_offset = Vec2d(0.0, 40.0);
+    seat.height_cm = 40.0;
+    seat.x_range = Vec2d(-20.0, 27.0);
+    seat.shift_speed_cm_s = 20.0;
+    seat.shift_accel_cm_s2 = 60.0;
+    in.finish.valid = true;
+    in.finish.has_seat_x = true;
+    in.finish.seat_x = 26.0;
+    auto run = [&](const char *what, const rammp::curb::ExecDryRunOptions &options) {
+      const rammp::curb::CurbSchedule s = plan_and_log(in, up ? "up, seated" : "down, seated");
+      check(text("planned (%s)", s.summary), s.is_valid());
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      double foremost = 0.0;
+      for (const double past : r.final_past_edge_cm) {
+        foremost = max(foremost, past);
+      }
+      note(text("%s, %s: done %d in %.2f s, the front wheels %.1f cm past the edge",
+                up ? "up" : "down", what, r.done, r.seconds, foremost));
+      check(text("%s, %s: done", up ? "up" : "down", what), r.done && !r.faulted);
+      return foremost;
+    };
+    const double open = run("no end in view", {});
+    // As deep as the least the plan needs, the end seen: well short of where it rolled to.
+    in.terrain.far_depth_observed = true;
+    in.terrain.far_depth_cm = static_cast<float>(open - 20.0);
+    const double kept = run("an end 20 cm short of that", {});
+    check(text("... kept short of it (%.1f of %.1f cm)", kept, in.terrain.far_depth_cm),
+          kept <= in.terrain.far_depth_cm - 5.0);
+    in.terrain.far_depth_observed = false;
+    rammp::curb::ExecDryRunOptions sagged;
+    sagged.mismeasure = [](rammp::curb::ExecMeasure &m, const rammp::curb::Executor &, double) {
+      m.seat.pivot[0] -= 2.5;
+    };
+    const double off = run("the seat measured 2.5 cm off", sagged);
+    check(text("... not for ever (%.0f cm, %.0f with it right)", off, open), off < open + 120.0);
+  }
+}

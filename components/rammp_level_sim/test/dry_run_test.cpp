@@ -5183,6 +5183,60 @@ TEST_CASE("Level.DryRun.StandsOnWhatBearsFromTheStart") {
   }
 }
 
+// Catches: those wheels taken for carried ones as the robot drives off, its load not believed while
+// it rocks: drawn up from under it, over 1 deg of tilt for the rest of the run and the drive at its
+// slowest.
+TEST_CASE("Level.DryRun.StandsOnThemAsItDrivesOff") {
+  for (const double cross : {3.0, -7.0}) {
+    for (const double grade : {0.0, 5.0}) {
+      Options options;
+      options.frame_seconds = 1.0 / 60.0;
+      options.speed_cm_s = 0.0;
+      options.max_seconds = 22.0;
+      options.leg_loads = true;
+      options.sag_cm = 0.2;
+      options.keep_trace = true;
+      DryEvent back = make_event(5.0, Event::FOLD_ADOPT, 0.5);
+      back.cold = true;
+      options.events.push_back(back);
+      DryEvent off = make_event(8.0, Event::SET_SPEED);
+      off.value = 60.0;
+      options.events.push_back(off);
+      options.pitch_per_accel_deg = 0.0026;
+      const Result result =
+          sim::run(sim::make_six_wheel_robot(), sim::plane(grade, cross), options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 8.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      check(text("grade %+.0f, cross fall %+.0f: driven off from a cold hand-back, %.2f deg off "
+                 "level at most",
+                 grade, cross, peak),
+            peak < 1.0);
+    }
+  }
+}
+
+// Catches: a carried pair kept clear on a cross fall by its own half track alone: the pair that
+// stands is on one wheel too, and what that takes for pitch lowers the carried one as much again.
+TEST_CASE("Level.DryRun.CarriedPairOnACrossFall") {
+  for (const double cross : {-5.0, 7.0}) {
+    for (const double grade : {-6.0, 0.0, 6.0}) {
+      sim::Robot robot = sim::make_two_drive_pairs_robot();
+      robot.stance_rests = true;
+      Options options;
+      options.frame_seconds = 1.0 / 30.0;
+      options.speed_cm_s = 50.0;
+      options.max_seconds = 20.0;
+      const Result result = sim::run(robot, sim::plane(grade, cross), options);
+      check(text("grade %+.0f, cross fall %+.0f: the carried pair touched for %.1f s at a time",
+                 grade, cross, result.longest_carried_touch_seconds),
+            result.longest_carried_touch_seconds < 1.0);
+    }
+  }
+}
+
 // Catches: an attitude that comes back while the correction is given up for want of it, the ground
 // steered for the one from before: read as a divergence, and the base given up for good.
 TEST_CASE("Level.DryRun.AttitudeBackOnItsWayOut") {

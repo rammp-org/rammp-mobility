@@ -685,6 +685,8 @@ TEST_CASE("Level.Clear.ACarriedWheelThatBearsIsOnTheGround") {
     // A body transient is not ground: with the attitude not believed to be the ground's (a base
     // braked hard, pitching onto the wheels it carries) a load finds nothing.
     Clearance braked;
+    loads(0.0, 500.0);
+    braked.tick(legs, in, 2.5, dt); // (clear once: carried, not stood on)
     ClearInputs hard = in;
     hard.body_trust = 0.2;
     loads(300.0, 500.0);
