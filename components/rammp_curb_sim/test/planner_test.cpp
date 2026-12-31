@@ -5012,13 +5012,148 @@ TEST_CASE("Curb.Executor.LoadTouchdown") {
   check_equal("the sidewalk as planned: none down by its load", by_load_flat, 0);
 }
 
+namespace {
+/** What is done to a crossing of Curb.Executor.StandsOnTouch: nothing, as it is. */
+struct Disturbed {
+  double turn_at = -1.0;           /**< sent back this far along the plan (cm) */
+  double finish_at = -1.0;         /**< the stick let go this far along it (cm) */
+  double false_load_n = 0.0;       /**< a load read of each wheel on its way down... */
+  double false_load_seconds = 0.0; /**< ...for so long */
+  double jitter_cm = 0.0;          /**< its wheels' heights read so far off, at random */
+};
+} // namespace
+
+TEST_CASE("Curb.Executor.StandsOnTouch") {
+  // Onto a far side higher than it was found, no trace seeing it: each wheel stands where it met
+  // it, and the robot as it was. Pressed on to where the ground was found, the first wheels down
+  // lift their end of it, and leave the others with less on them.
+  // (And with wheels pressed in by next to nothing: what holds one up in the air is not made up for.)
+  for (const float preload : {rammp::curb::Tuning().plant_preload, 0.1f}) {
+    for (const bool up : {true, false}) {
+      for (const char *curb : {"Square", "Oblique30"}) {
+        rammp::curb::PlannerInput in = plan_on(plan_scenario(curb, up));
+        in.tuning.plant_preload = preload;
+        const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+        const std::string what =
+            text("%s %s, preload %.1f cm", std::string(curb), up ? "up" : "down", preload);
+        if (!check(text("%s planned (%s)", what, s.summary), s.is_valid())) {
+          continue;
+        }
+        // How far off its plan the base is tilted with one or two wheels down on the far side; how
+        // much of a wheel's higher ground it is still told of a second after it has come down; how
+        // far over the ground a wheel is that counts as standing as another begins to lift; how often
+        // the wheels come down; and the least margin.
+        double told = 0.0, over_it = 0.0, floats = 0.0, margin = 0.0;
+        int downs = 0;
+        const auto tilted = [&](double stands, double higher, const Disturbed &by = Disturbed()) {
+          const SettingFor setting{"Curb.StandOnTouch", stands};
+          rammp::curb::ExecDryRunOptions options;
+          options.dt = 1.0 / 60.0;
+          options.probes = false;
+          options.true_offset_cm = Vec2d(0.0, higher);
+          options.load_n_per_cm = 800.0;
+          options.false_load_n = by.false_load_n;
+          options.false_load_seconds = by.false_load_seconds;
+          options.false_load_high = by.false_load_seconds > 1.0; // (as high as it is believed)
+          if (by.turn_at > 0.0) {
+            options.turn_about_at_cm = {by.turn_at};
+          }
+          if (by.finish_at > 0.0) {
+            options.finish_in_place_at_travel_cm = by.finish_at;
+            options.max_seconds = 90.0;
+          }
+          double most = told = over_it = floats = 0.0;
+          downs = 0;
+          std::vector<double> down(s.wheels.size(), 0.0);
+          std::vector<rammp::curb::WheelState> was(s.wheels.size(),
+                                                   rammp::curb::WheelState::PLANTED);
+          std::mt19937 random(3);
+          std::normal_distribution<double> normal(0.0, 1.0);
+          options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+            int over = 0;
+            double highest = 0.0;
+            bool lifts = false;
+            for (int i = 0; i < count(e.get_wheels()); ++i) {
+              const rammp::curb::ExecWheel &w = e.get_wheels()[i];
+              const bool stands_there = w.plane == 1 && w.state == rammp::curb::WheelState::PLANTED;
+              highest = stands_there ? max(highest, w.raw_bottom_cm - higher) : highest;
+              lifts |= w.state == rammp::curb::WheelState::LIFTING && w.state != was[i];
+              downs += w.state == rammp::curb::WheelState::LOADING && w.state != was[i] ? 1 : 0;
+              was[i] = w.state;
+              over += w.plane == 1 && w.state != rammp::curb::WheelState::PLANTING ? 1 : 0;
+              down[i] = stands_there ? down[i] + options.dt : 0.0;
+              told = down[i] > 1.0 && w.on_touch ? max(told, w.touch_off_cm) : told;
+            }
+            over_it = lifts ? max(over_it, highest) : over_it;
+            floats = max(floats, highest);
+            for (rammp::curb::ExecLeg &l : m.legs) {
+              const double off = by.jitter_cm > 0.0 ? by.jitter_cm * normal(random) : 0.0;
+              l.xz[1] += off;
+              l.wheel_world[2] += off;
+            }
+            const rammp::curb::ScheduleSample *at = e.get_plan().sample_at(e.get_s());
+            if (at && over >= 1 && over <= 2) {
+              most = max(most, max(abs(m.attitude_deg.x() - at->pitch_deg),
+                                   abs(m.attitude_deg.y() - at->roll_deg)));
+            }
+          };
+          const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+          check(text("%s, %.1f cm higher%s: done, no fault (%s)", what, higher,
+                     by.turn_at > 0.0 ? ", sent back" : "", r.fault_why),
+                r.done && !r.faulted);
+          margin = r.min_margin_cm;
+          return most;
+        };
+        const double stands = tilted(1.0, 1.0);
+        check_equal(text("%s, 1 cm higher: each wheel comes down once", what), downs,
+                    count(s.wheels));
+        const double presses = tilted(0.0, 1.0);
+        check(text("%s, 1 cm higher: tilted by %.2f deg at the most, %.2f pressed on", what, stands,
+                   presses),
+              stands < presses - 0.1);
+        // Their heights read with a jitter of half a millimetre: not taken for the ground giving.
+        tilted(1.0, 1.0, {.jitter_cm = 0.05});
+        check_equal(text("%s, 1 cm higher, heights that jitter: each wheel comes down once", what),
+                    downs, count(s.wheels));
+        // Sent back with its first wheels there, it stands on them as it did.
+        const double back = tilted(1.0, 1.0, {.turn_at = s.wheels[0].s_loaded + 10.0});
+        check(text("%s, 1 cm higher, sent back: tilted by %.2f deg at the most", what, back),
+              back < presses - 0.1);
+        // Taken to be down by a load read that is not there, still over the ground: it goes on down to
+        // it, and no other wheel lifts, nor do the centre wheels walk home, until it has.
+        for (const double finish_at : {-1.0, s.wheels.back().s_land}) {
+          if (finish_at > 0.0 && std::string(curb) != "Square") {
+            continue; // (let go there, at an angle, it waits: it cannot finish in place)
+          }
+          tilted(1.0, 0.0, {.finish_at = finish_at});
+          const double sound = margin;
+          for (const double seconds : {0.08, 0.3, 10.0}) {
+            tilted(1.0, 0.0,
+                   {.finish_at = finish_at, .false_load_n = 400.0, .false_load_seconds = seconds});
+            const std::string with = text("%s, a load read for %.2f s that is not there%s", what,
+                                          seconds, finish_at > 0.0 ? ", finishing in place" : "");
+            check(text("%s: %.2f cm of it left a second later", with, told), told < 0.15);
+            check(text("%s: %.2f cm over it, standing", with, floats), floats < 0.3);
+            check(text("%s: %.2f cm over the ground as another lifts", with, over_it),
+                  over_it < 0.15);
+            check(text("%s: margin %.2f cm, %.2f without", with, margin, sound),
+                  margin > sound - 1.0);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("Curb.Executor.FalseLoad") {
   // A load read of a wheel that is still in the air on its way down. A jolt (under
-  // kLoadTouchSeconds) is not taken for the ground. One that stays is: the wheel is taken for down,
-  // the robot does not stand on it, and the dry run says so (its margin).
+  // kLoadTouchSeconds) is not taken for the ground. One that stays is, and is found out as the wheel
+  // goes down with its leg (Curb.StandOnTouch). Not so at 0: the wheel is taken for down, the robot
+  // does not stand on it, and the dry run says so (its margin).
   int fooled = 0;
   double least = std::numeric_limits<double>::max(),
-         least_sound = std::numeric_limits<double>::max();
+         least_sound = std::numeric_limits<double>::max(),
+         least_believed = std::numeric_limits<double>::max();
   for (const char *name : {"Square", "Oblique30", "ObliqueNeg30"}) {
     for (const bool up : {true, false}) {
       const rammp::curb::PlannerInput in = plan_on(plan_scenario(name, up));
@@ -5045,6 +5180,14 @@ TEST_CASE("Curb.Executor.FalseLoad") {
           run("each wheel's load jolted on its way down", 0.04, jolted);
       const rammp::curb::ExecDryRunResult False =
           run("a load read of each wheel all its way down", 10.0, by);
+      {
+        const SettingFor setting{"Curb.StandOnTouch", 0.0};
+        int believed = 0;
+        least_believed =
+            min(least_believed,
+                run("a load read of each wheel all its way down, and believed", 10.0, believed)
+                    .min_margin_cm);
+      }
       check_equal("none down by its load", none, 0);
       check_equal("none by a jolt", jolted, 0);
       check(text("done, no fault (%s)", jolt.fault_why), jolt.done && !jolt.faulted);
@@ -5093,8 +5236,10 @@ TEST_CASE("Curb.Executor.FalseLoad") {
     }
   }
   check(text("a load that is not there is believed: %d wheels", fooled), fooled >= 20);
-  check(text("and the robot does not stand on those: %.1f cm, not %.1f", least, least_sound),
-        least < 0.0 && least_sound > 2.0);
+  check(text("and found out: margin %.1f cm, %.1f without", least, least_sound),
+        least > 2.0 && least_sound > 2.0);
+  check(text("or the robot does not stand on those: %.1f cm", least_believed),
+        least_believed < 0.0);
 }
 
 TEST_CASE("Curb.Executor.LoadedBias") {
