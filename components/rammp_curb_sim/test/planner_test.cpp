@@ -7570,3 +7570,42 @@ TEST_CASE("Curb.DryRun.LevelInWaitsForTheSeatHeight") {
   check("the seat at the plan's height: no wait",
         there.level_in_begun_seconds < options.seat_to_height_seconds - 0.5);
 }
+
+// Catches: a crossing done with its seat within reach of its end but still on its way there: the
+// drive mode it hands the robot to keeps the seat where it finds it, and stopped dead from 20 cm/s
+// with its rider on it, it lifted the rear wheels.
+TEST_CASE("Curb.DryRun.DoneWithTheSeatAtRest") {
+  for (const bool up : {true, false}) {
+    rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", up));
+    in.tuning.leg_speed = 60.0f;
+    in.tuning.leg_acceleration = 800.0f;
+    in.tuning.center_shift_speed = 45.0f;
+    in.tuning.servo_lag_seconds = 0.03f; // the seat close behind its command, as a strong one is
+    rammp::curb::ModelSeat &seat = in.model.seat;
+    seat.has = true;
+    seat.zero_pivot = Vec2d(0.0, 30.0);
+    seat.mechanism_mass_kg = 5.0;
+    seat.payload_mass_kg = 40.0;
+    seat.payload_offset = Vec2d(0.0, 40.0);
+    seat.height_cm = 40.0;
+    seat.x_range = Vec2d(-20.0, 27.0);
+    seat.shift_speed_cm_s = 20.0;
+    seat.shift_accel_cm_s2 = 60.0;
+    const rammp::curb::CurbSchedule s = plan_and_log(in, up ? "up, seated" : "down, seated");
+    if (!check(text("planned (%s)", s.summary), s.is_valid())) {
+      return;
+    }
+    // Where the seat has furthest to go in Settle, the crossing waits for it alone.
+    in.finish.valid = true;
+    in.finish.has_seat_x = true;
+    for (const double end : {-19.0, 0.0, 26.0}) {
+      in.finish.seat_x = end;
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, {});
+      note(text("%s, the seat to end at %+.0f: done %d in %.2f s, its command at %.1f cm/s then",
+                up ? "up" : "down", end, r.done, r.seconds, r.seat_last_cm_s));
+      check(text("%s, to %+.0f: done", up ? "up" : "down", end), r.done && !r.faulted);
+      check(text("... the seat all but at rest (%.1f cm/s)", r.seat_last_cm_s),
+            r.seat_last_cm_s <= 2.0 + 1e-6);
+    }
+  }
+}
