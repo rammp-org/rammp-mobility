@@ -7647,12 +7647,15 @@ TEST_CASE("Curb.DryRun.SettlesShortOfTheFarEnd") {
       return foremost;
     };
     const double open = run("no end in view", {});
-    // As deep as the least the plan needs, the end seen: well short of where it rolled to.
+    // Its end seen nearer than that: well before the seat is home, and about where the last wheels
+    // take their load.
     in.terrain.far_depth_observed = true;
-    in.terrain.far_depth_cm = static_cast<float>(open - 20.0);
-    const double kept = run("an end 20 cm short of that", {});
-    check(text("... kept short of it (%.1f of %.1f cm)", kept, in.terrain.far_depth_cm),
-          kept <= in.terrain.far_depth_cm - 5.0);
+    for (const double nearer : {20.0, 45.0}) {
+      in.terrain.far_depth_cm = static_cast<float>(open - nearer);
+      const double kept = run("its end in view", {});
+      check(text("... kept short of it (%.1f of %.1f cm)", kept, in.terrain.far_depth_cm),
+            kept <= in.terrain.far_depth_cm - 5.0);
+    }
     in.terrain.far_depth_observed = false;
     rammp::curb::ExecDryRunOptions sagged;
     sagged.mismeasure = [](rammp::curb::ExecMeasure &m, const rammp::curb::Executor &, double) {
