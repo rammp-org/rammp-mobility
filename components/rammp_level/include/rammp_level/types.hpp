@@ -156,6 +156,18 @@ constexpr int kAdoptPasses = 4;
  *  low-passed over this long (s): a joint's standing shortfall under the
  *  load, not what a leg on the move is behind by for a moment. */
 constexpr Real kSagFilterSeconds = 1.0;
+/** ... of a stance that has stood still for this long (s): no baseline moving
+ *  faster than this (cm/s). */
+constexpr Real kSagStillSeconds = 0.5;
+constexpr Real kSagStillCmS = 0.1;
+/** With the attitude lost for good (Tuning::measurement_loss_seconds), the
+ *  correction is held for this much further travel (cm) and then let go. */
+constexpr Real kLostTravelCm = 50.0;
+/** How the robot's speed changes -- whether it is being braked, or driven off
+ *  hard -- is read over this long (s), whatever the tick: from one tick to the
+ *  next a ripple of a few cm/s in the speed is 480 cm/s^2 at 240 ticks a second,
+ *  and the ground's own turning was taken for the body's. (One tick's at 16.) */
+constexpr Real kSpeedChangeSeconds = 0.0625;
 /** A release's walk to the stance waits while the ground itself is
  *  turning under the robot faster than this (deg/s, the speed cap's own
  *  reading of it): one deliberate change of the rider's attitude at a

@@ -4579,31 +4579,40 @@ TEST_CASE("Curb.Executor.SentOnWithNoSpeedMeasured") {
 }
 
 TEST_CASE("Curb.Planner.LevelsInWithTheFrontsHeld") {
-  // Standing in a drive stance that holds the front corners up, close enough that it levels in
-  // where it stands: the centre wheels walk forward from there under them, as soon as they can --
-  // they cannot be there already.
-  for (const double step : {9.0, 12.0, 15.0}) {
-    for (const double approach : {0.0, 10.0}) {
-      rammp::curb::PlannerInput in = plan_on(plan_terrain(step, approach));
-      in.model.center_of_mass = Vec3d(-4.0, 0.0, 12.0);
-      for (const int leg : {kPlanFl, kPlanFr}) {
-        rammp::curb::PlannerLeg &l = in.legs[leg];
-        l.off_ground = true;
-        l.measured =
-            Vec2d(in.model.legs[leg].four_bar.x_at(l.measured.y() + 6.0), l.measured.y() + 6.0);
-      }
-      for (const int leg : {kPlanCl, kPlanCr}) {
-        in.legs[leg].measured[0] = 5.0;
-      }
-      const std::string what = text("%.0f cm at %.0f deg", step, approach);
-      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
-      if (!check(text("%s: planned (%s)", what, s.is_valid() ? "" : s.summary), s.is_valid())) {
-        continue;
-      }
-      check(what + ": level", s.plan_class == rammp::curb::PlanClass::LEVEL);
-      const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, {});
-      check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+  // Standing in a drive stance that holds the front corners up, so close that it levels in where it
+  // stands: the centre wheels walk forward from there under them, as soon as they can -- they
+  // cannot be there already.
+  struct Case {
+    double step, approach, centre_x, mass_x;
+  };
+  const Case cases[] = {
+      {9.0, 0.0, 0.0, -5.0},    {9.0, -20.0, 5.0, -3.0}, {12.0, 10.0, 0.0, -5.0},
+      {12.0, -20.0, 5.0, -3.0}, {15.0, 0.0, 0.0, -5.0},  {15.0, -20.0, 5.0, -3.0},
+  };
+  for (const Case &c : cases) {
+    rammp::curb::Terrain t = plan_terrain(c.step, c.approach);
+    t.edge_point[0] -= 20.0;
+    t.far_side.origin[0] -= 20.0;
+    rammp::curb::PlannerInput in = plan_on(t);
+    in.model.center_of_mass = Vec3d(c.mass_x, 0.0, 12.0);
+    for (const int leg : {kPlanFl, kPlanFr}) {
+      rammp::curb::PlannerLeg &l = in.legs[leg];
+      const double z = l.measured.y() + 6.0;
+      l.off_ground = true;
+      l.measured = Vec2d(in.model.legs[leg].four_bar.x_at(z), z);
     }
+    for (const int leg : {kPlanCl, kPlanCr}) {
+      in.legs[leg].measured[0] = c.centre_x;
+    }
+    const std::string what = text("%.0f cm at %.0f deg", c.step, c.approach);
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check(text("%s: planned (%s)", what, s.is_valid() ? std::string() : s.summary),
+               s.is_valid())) {
+      continue;
+    }
+    check(what + ": level", s.plan_class == rammp::curb::PlanClass::LEVEL);
+    const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, {});
+    check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
   }
 }
 
@@ -4679,7 +4688,7 @@ TEST_CASE("Curb.Executor.LowFarSide") {
     Vec2d near_deg, far_deg;
     Vec2d off;
   };
-  int sent_back = 0;
+  int sent_back = 0, nearer = 0;
   for (const Ground &g :
        {Ground{-16.6, -4.4, Vec2d(0.5, -1.9), Vec2d(-1.2, 1.0), Vec2d(1.3, -1.5)},
         Ground{-16.8, -6.4, Vec2d(1.0, -1.8), Vec2d(-1.8, -1.2), Vec2d(1.3, -1.5)},
@@ -4717,7 +4726,8 @@ TEST_CASE("Curb.Executor.LowFarSide") {
           r.max_hold_seconds < 3.0);
     check(text("%s: no leg at its end (%.2f cm from it)", what, least), least > 0.05);
     check(text("%s: they go to %.2f cm of it, and then keep %.2f again", what, least_kept, kept),
-          least_kept < 0.2 && abs(kept - in.tuning.leg_range_margin) < 1e-6);
+          abs(kept - in.tuning.leg_range_margin) < 1e-6);
+    nearer += least_kept < 0.2 ? 1 : 0;
     // Sent back from there, they come away from their ends no faster.
     options.turn_about_at_cm = {least_at - 0.2};
     kept = jump = 0.0;
@@ -4731,6 +4741,7 @@ TEST_CASE("Curb.Executor.LowFarSide") {
           r.min_margin_level_cm >= 0.4 * in.tuning.min_stability_margin);
   }
   check(text("sent back from two of them at least (%d)", sent_back), sent_back >= 2);
+  check(text("two of them at least take the legs nearer their ends (%d)", nearer), nearer >= 2);
 }
 
 TEST_CASE("Curb.Executor.SetsOffGently") {

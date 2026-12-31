@@ -1532,7 +1532,8 @@ TEST_CASE("Level.Loop.GroundGateFollowsOnlyAsFarAsTravelled") {
 // braking is, and a gentle change of speed distrusted (a drive slowed by the
 // speed cap, or meeting a grade, left behind).
 TEST_CASE("Level.Loop.GroundGateDistrustsABaseBeingBraked") {
-  const Real dt = 0.05;
+  const Real dt =
+      kSpeedChangeSeconds; // (what the speed's change is read over: a tick of it is whole)
   const Real turn = 0.2;
   GroundGate gate;
   gate.seed(Vec2{});
@@ -1543,32 +1544,32 @@ TEST_CASE("Level.Loop.GroundGateDistrustsABaseBeingBraked") {
   gate.tick(Vec2{}, 60.0, turn, 0.0, dt);
   near("cruising: believed", gate.get_trust(), 1.0, 0.0);
 
-  // 60 to 40 cm/s in a tick: 400 cm/s^2. The reading dips 1.5 deg with it.
+  // 60 to 40 cm/s in a tick: 320 cm/s^2. The reading dips 1.5 deg with it.
   const Vec2 knock(-1.5, 0.0);
   Vec2 seen = gate.tick(knock, 40.0, turn, 0.0, dt);
   near("braked hard: not believed at all", gate.get_trust(), 0.0, 0.0);
   near_both("... and nothing of the dip is taken, not even at the settling allowance", seen, Vec2{},
             0.0);
 
-  // Steady again: the belief comes back a tenth a tick (0.05 s of 0.5 s).
+  // Steady again: the belief comes back an eighth a tick (0.0625 s of 0.5 s).
   seen = gate.tick(knock, 40.0, turn, 0.0, dt);
-  near("steady again: a tenth believed after a tick", gate.get_trust(), 0.1, 1.0e-12);
-  near("... and a tenth of the allowance given", seen.x(),
-       -0.1 * (t.settle_deg_per_sec + turn * 40.0) * dt, 1.0e-12);
-  for (int index = 0; index < 8; ++index) {
+  near("steady again: an eighth believed after a tick", gate.get_trust(), 0.125, 1.0e-12);
+  near("... and an eighth of the allowance given", seen.x(),
+       -0.125 * (t.settle_deg_per_sec + turn * 40.0) * dt, 1.0e-12);
+  for (int index = 0; index < 6; ++index) {
     gate.tick(seen, 40.0, turn, 0.0, dt);
   }
-  near("nine ticks: nine tenths", gate.get_trust(), 0.9, 1.0e-9);
+  near("seven ticks: seven eighths", gate.get_trust(), 0.875, 1.0e-9);
   gate.tick(seen, 40.0, turn, 0.0, dt);
   near("half a second: believed again", gate.get_trust(), 1.0, 1.0e-9);
 
-  // 40 to 35 in a tick, 100 cm/s^2: a drive slowed gently is believed.
+  // 40 to 35 in a tick, 80 cm/s^2: a drive slowed gently is believed.
   gate.tick(seen, 35.0, turn, 0.0, dt);
   near("slowed gently: still believed", gate.get_trust(), 1.0, 0.0);
-  // 35 to 23.75, 225 cm/s^2: halfway between the two.
-  gate.tick(seen, 23.75, turn, 0.0, dt);
+  // 35 to 20.9375, 225 cm/s^2: halfway between the two.
+  gate.tick(seen, 20.9375, turn, 0.0, dt);
   near("halfway between the two accelerations: half believed", gate.get_trust(), 0.5, 1.0e-9);
-  // Driving off is the same to a body as braking: 23.75 to 43.75.
+  // Driving off is the same to a body as braking: 20.9375 to 43.75.
   gate.tick(seen, 43.75, turn, 0.0, dt);
   near("driven off hard: not believed", gate.get_trust(), 0.0, 0.0);
 
@@ -1579,6 +1580,33 @@ TEST_CASE("Level.Loop.GroundGateDistrustsABaseBeingBraked") {
   // ... and forgets the speed before it: no acceleration on the next tick.
   gate.tick(Vec2(2.0, 1.0), 0.0, turn, 0.0, dt);
   near("Seed: the speed before it is forgotten", gate.get_trust(), 1.0, 0.0);
+}
+
+// Catches: how hard the base is braked read from one tick's change of speed: at 240 ticks a second a
+// ripple of 2 cm/s in the speed is then more than the gate believes, and the ground's own turning is
+// taken for the body's -- the correction stops, and levelling faults on a ramp.
+TEST_CASE("Level.Loop.GroundGateReadsTheSpeedOverATimeNotATick") {
+  for (const Real rate : {16.0, 30.0, 60.0, 120.0, 240.0}) {
+    const Real dt = 1.0 / rate;
+    GroundGate gate;
+    gate.seed(Vec2{});
+    Real least = 1.0, time = 0.0;
+    for (; time < 3.0; time += dt) {
+      gate.tick(Vec2{}, 80.0 + 1.0 * sin(2.0 * std::numbers::pi * 25.0 * time), 0.2, 0.0, dt);
+      least = min(least, gate.get_trust());
+    }
+    check(text("%.0f a second: a ripple in the speed is no braking (%.2f believed)", rate, least),
+          least >= 0.95);
+    // Braked at 400 cm/s^2 from there it is, and in time.
+    Real speed = 80.0, braked = 0.0;
+    while (gate.get_trust() > 0.0 && speed > 0.0) {
+      speed -= 400.0 * dt;
+      braked += dt;
+      gate.tick(Vec2{}, max(0.0, speed), 0.2, 0.0, dt);
+    }
+    check(text("%.0f a second: braked hard, not believed after %.3f s", rate, braked),
+          gate.get_trust() == 0.0 && braked <= 0.13);
+  }
 }
 
 // Catches: a stance being ramped under a standing robot taken for a knock
