@@ -268,13 +268,15 @@ rammp::Setting<int> setting_take_over_held_legs(
 
 bool take_over_held_legs_on() { return setting_take_over_held_legs.get() != 0; }
 
-/**
- * A trapezoid tracker: the command c moving at cv toward target, at most
- * speed, its speed changing by at most accel.
- */
+double step_towards(double value, double target, double max_step) {
+  return value + clamp(target - value, -max_step, max_step);
+}
+} // namespace
+
 void track_trapezoid(double &c, double &cv, double target, double speed, double accel, double dt) {
   const double gap = target - c;
-  const double want = sign(gap) * min(speed, sqrt(2.0 * accel * abs(gap)));
+  const double half = 0.5 * accel * dt;
+  const double want = sign(gap) * min(speed, sqrt(half * half + 2.0 * accel * abs(gap)) - half);
   cv += clamp(want - cv, -accel * dt, accel * dt);
   c += cv * dt;
   if ((target - c) * gap <= 0.0 && abs(cv) <= accel * dt * 1.01) {
@@ -282,11 +284,6 @@ void track_trapezoid(double &c, double &cv, double target, double speed, double 
     cv = 0.0;
   }
 }
-
-double step_towards(double value, double target, double max_step) {
-  return value + clamp(target - value, -max_step, max_step);
-}
-} // namespace
 
 double hip_walk_accel_cm_s2(const ExecLeg &l, double share) {
   double least = std::numeric_limits<double>::max();
@@ -387,7 +384,8 @@ bool is_airborne(WheelState state) {
 /**
  * The speeding up and braking (cm/s^2) a measured margin is taken at: the crossing's, or
  * PlannerInput::margin_acceleration / Deceleration where more (the plan's margins are taken so
- * too).
+ * too). Not an emergency's: over a braking cap by more than kEmergencyOverCmS the robot brakes at
+ * twice its deceleration, for a few tenths of a second, on what margin there is.
  */
 double margin_accel_of(const PlannerInput &in) {
   return max(static_cast<double>(in.tuning.acceleration), in.margin_acceleration);
@@ -1193,7 +1191,7 @@ bool Executor::turn_about(std::string &out_why) {
   }
   const bool back = !going_back_;
   CurbSchedule plan;
-  if (back && !back_out_plan(in_, plan_, plan, out_why)) {
+  if (back && !back_out_plan(in_, plan_, s_, plan, out_why)) {
     return false;
   }
   PlannerInput in = back ? turned_about(in_) : in_ahead_;
@@ -1272,6 +1270,8 @@ bool Executor::turn_about(std::string &out_why) {
     return false;
   }
   going_back_ = back;
+  // (At rest: with no speed measured, begin has it at the plan's entry speed.)
+  v_cmd_ = v_hat_ = 0.0;
   counts_ = counts;
   tick_cadence_ = cadence;
   elapsed_ = elapsed;
@@ -2640,13 +2640,14 @@ double Executor::lift_deadline(int leg, const ExecMeasure &measure) const {
   // robot under the plan's speed at every such lift. Only the walk it is sure to make (walk_ahead:
   // none aft for a leg not following its command).
   const bool walks = m_->is_centre(leg) && !centres_held_ && lift_walk_on();
+  const CentreWalk walk = walks ? centre_walk(leg, measure) : CentreWalk();
   // The leg height (chassis frame) the profile asks at each point ahead from its window on (short
   // of it the wheel may still be rising from the ground, as the plan has it), the chassis as the
   // plan has it there; no height where it asks none.
   constexpr double kStepCm = 1.0;
   SmallVector<double, 128> need;
   for (double x = 0.0; x <= span + 1e-6 && count(need) < 128; x += kStepCm) {
-    const double along = x + (walks ? walk_ahead(leg, measure, x) : 0.0);
+    const double along = x + (walks ? walk_ahead(walk, x) : 0.0);
     if (w.past_edge_cm + along * cos < p.d_up) {
       need.push_back(-std::numeric_limits<double>::max());
       continue;
@@ -3002,8 +3003,9 @@ double Executor::touch_distance(int leg, const ExecMeasure &measure) const {
   // make (walk_ahead).
   const bool walks = m_->is_centre(leg) && !centres_held_ && lift_walk_on();
   const double most = span + (walks ? kWalkedSearchCm : 0.0);
+  const CentreWalk walk = walks ? centre_walk(leg, measure) : CentreWalk();
   for (double ahead = 0.0; ahead <= most + 1e-6; ahead += kTouchStepCm) {
-    const Vec2d at = xy + plan_.heading * (ahead + (walks ? walk_ahead(leg, measure, ahead) : 0.0));
+    const Vec2d at = xy + plan_.heading * (ahead + (walks ? walk_ahead(walk, ahead) : 0.0));
     if (ahead > span && m_->get_terrain().distance_past_edge(at) >= p.d_down) {
       break;
     }
@@ -3028,6 +3030,7 @@ double Executor::walked_distance(int leg, const ExecMeasure &measure, double one
   if (!m_->is_centre(leg) || centres_held_ || !brake_walk_on() || !has(measure.legs, leg)) {
     return one_to_one_cm;
   }
+  const CentreWalk walk = centre_walk(leg, measure);
   // The plan's fore/aft is a function of the travel, so the walk goes on as the robot brakes: the
   // travel at which the wheel, walking so from where it stands (walk_ahead: only the walk it is
   // sure to make), comes to its window (or to_cm past the edge) -- kTouchMarginCm kept for the
@@ -3035,7 +3038,7 @@ double Executor::walked_distance(int leg, const ExecMeasure &measure, double one
   return walked_room_cm(wheels_[leg].past_edge_cm,
                         to_cm < std::numeric_limits<double>::max() ? to_cm : plan_.wheels[leg].d_up,
                         max(0.1, m_->normal_share()), one_to_one_cm,
-                        [&](double a) { return walk_ahead(leg, measure, a); });
+                        [&](double a) { return walk_ahead(walk, a); });
 }
 
 double walked_room_cm(double past_edge_cm, double window_cm, double cos, double one_to_one_cm,
@@ -3055,10 +3058,12 @@ double walked_room_cm(double past_edge_cm, double window_cm, double cos, double 
   return most;
 }
 
-double Executor::walk_ahead(int leg, const ExecMeasure &measure, double ahead_cm) const {
-  const int side = m_->side(leg);
+Executor::CentreWalk Executor::centre_walk(int leg, const ExecMeasure &measure) const {
   const ExecLeg &l = measure.legs[leg];
-  const double x_here = between(s_).x[side];
+  CentreWalk walk;
+  walk.side = m_->side(leg);
+  walk.x_now = l.xz.x();
+  walk.x_here = between(s_).x[walk.side];
   // A lift begun under leg_start_seconds ago: its 5-bar's servos still starting the walk it began
   // with it -- off a lag model that has no start in it, and behind a plan that walks it aft at once
   // -- but not stalled: the plan's walk from here on credited. (Not credited, the braking cap took
@@ -3066,8 +3071,12 @@ double Executor::walk_ahead(int leg, const ExecMeasure &measure, double ahead_cm
   // timed on that walk.)
   const ExecWheel &w = wheels_[leg];
   const bool starting = w.state == WheelState::LIFTING && elapsed_ - w.since < leg_start_seconds();
-  return walk_ahead_cm(l.xz.x(), x_here, between(s_ + ahead_cm).x[side],
-                       starting || walk_tracking(l.xz.x(), x_here, l.lag_x_known, l.lag_x));
+  walk.tracking = starting || walk_tracking(walk.x_now, walk.x_here, l.lag_x_known, l.lag_x);
+  return walk;
+}
+
+double Executor::walk_ahead(const CentreWalk &walk, double ahead_cm) const {
+  return walk_ahead_cm(walk.x_now, walk.x_here, between(s_ + ahead_cm).x[walk.side], walk.tracking);
 }
 
 double Executor::braking_cap(const ExecMeasure &measure, int &out_leg) const {
@@ -3220,6 +3229,29 @@ const ExecMeasure &Executor::stand_in(const ExecMeasure &measure) {
   std::erase_if(now.probes, is_probe_lost);
   seen_ = std::move(now);
   return seen_;
+}
+
+void Executor::from_where_they_stand(std::span<TerrainProbe> probes) const {
+  const Terrain &terrain = m_->get_terrain();
+  for (int i = 0; i < count(wheels_); ++i) {
+    if (wheels_[i].plane != 1 || wheels_[i].state != WheelState::PLANTED) {
+      continue;
+    }
+    double off = 0.0;
+    for (const TerrainProbe &p : probes) {
+      if (p.leg == i && p.hit && abs(p.ahead_cm) < 1e-6 && is_finite(p.z) &&
+          terrain.distance_past_edge(p.xy) > 0.0) {
+        off = p.z - terrain.far_side.height_at(p.xy);
+      }
+    }
+    for (TerrainProbe &p : probes) {
+      if (p.leg == i && terrain.distance_past_edge(p.xy) > 0.0) {
+        p.z -= off;
+        p.above_z -= off;
+        p.below_z -= off;
+      }
+    }
+  }
 }
 
 void Executor::watch_measuring(const char *lost, double dt) {
@@ -3406,8 +3438,17 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       counts_.terrain_off_plane = tc.worst_plane;
       counts_.terrain_off_ahead_cm = tc.worst_ahead_cm;
     }
-    if (terrain_watch_.tick(tc, allowed, dt) == Verdict::FAULT) {
-      const int leg = tc.worst_leg;
+    // A wheel that has crossed rolls on over what is there, and lands no more: the ground ahead of
+    // it counts against where it stands, not against the plane found from before the edge, which a
+    // slope found 1 % out has 1.5 cm off by the time the front wheels are that far on. (A step up
+    // or down ahead of it does count.)
+    TerrainCheck seen = tc;
+    if (begun) {
+      from_where_they_stand(probes);
+      seen = check_terrain(terrain, probes, Vec2d{});
+    }
+    if (terrain_watch_.tick(seen, allowed, dt) == Verdict::FAULT) {
+      const int leg = seen.worst_leg;
       const std::string whose = has(in_.legs, leg) ? text("'%s' (%s)", in_.legs[leg].name,
                                                           wheel_state_name(wheels_[leg].state))
                                                    : std::string("no wheel in particular");
@@ -3418,9 +3459,9 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
                                           : text("more than TerrainMismatchCm %.1f", allowed);
       fault(text("terrain not as detected: the %s surface %.1f cm %s than detected %.0f cm %s %s, "
                  "%s",
-                 tc.worst_plane == 1 ? "far" : "near", abs(tc.worst_cm),
-                 tc.worst_cm > 0.0 ? "higher" : "lower", abs(tc.worst_ahead_cm),
-                 tc.worst_ahead_cm >= 0.0 ? "ahead of" : "behind", whose, beyond));
+                 seen.worst_plane == 1 ? "far" : "near", abs(seen.worst_cm),
+                 seen.worst_cm > 0.0 ? "higher" : "lower", abs(seen.worst_ahead_cm),
+                 seen.worst_ahead_cm >= 0.0 ? "ahead of" : "behind", whose, beyond));
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
@@ -4281,6 +4322,36 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
             : std::string("the centre wheels walk on"));
   }
 
+  // Swing clearance: a clear wheel's rim, inside its window, nearer than kSwingFaultCm to the
+  // terrain the probes find under it stops the robot; still there after kSwingFaultSeconds, a
+  // fault.
+  swing_stop_ = false;
+  int swing_leg = kNone;
+  double swing_gap = 0.0;
+  for (int i = 0; i < n; ++i) {
+    ExecWheel &w = wheels_[i];
+    const WheelPlan &p = plan_.wheels[i];
+    if (w.state != WheelState::CLEAR || w.past_edge_cm <= p.d_up || w.past_edge_cm >= p.d_down) {
+      w.swing_low.reset();
+      continue;
+    }
+    const double gap = rim_gap(i, measure.legs[i].wheel_world, m_->radius(i), m_->roll_direction(i),
+                               m_->tyre_width(i), measure.probes);
+    const Verdict verdict = w.swing_low.tick(gap, dt);
+    if (verdict == Verdict::FAULT) {
+      fault(text("'%s' (clear) %.2f cm over the terrain under it, %.1f cm past the edge inside its "
+                 "window, for %.1f s (under %.1f)",
+                 in_.legs[i].name, gap, w.past_edge_cm, w.swing_low.low.seconds, kSwingFaultCm));
+      tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
+      return;
+    }
+    if (verdict == Verdict::HOLD && (!swing_stop_ || gap < swing_gap)) {
+      swing_stop_ = true;
+      swing_leg = i;
+      swing_gap = gap;
+    }
+  }
+
   // The legs' targets and commands.
   bool caught_up = true;
   for (int i = 0; i < n; ++i) {
@@ -4525,6 +4596,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     target = clamp_to_reach(i, x, target);
     w.reach_deficit_cm = max(0.0, target - wanted);
     w.reach_clamped = w.reach_deficit_cm > 0.05;
+    const double target_was = w.target_z;
     w.target_z = target;
     w.target_rise_cm = rise;
     // A wheel being set down slows over its last few centimetres (its target is Pressed under the
@@ -4535,8 +4607,18 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       speed = min(leg_speed, touchdown_speed_cap(w.cmd_z - (target + pressed), t));
     } else if (w.state == WheelState::LIFTING) {
       speed = eased_lift_speed(i, target);
+    } else if (w.state == WheelState::LOADING && t.touchdown_speed > 0.0f && dt > 1e-6) {
+      speed = min(leg_speed, t.touchdown_speed + abs(target - target_was) / dt);
     }
-    track_trapezoid(w.cmd_z, w.cmd_vz, target, speed, leg_accel, dt);
+    double aim = target;
+    if (w.state == WheelState::PLANTING && t.touchdown_speed > 0.0f &&
+        t.touchdown_speed < leg_speed) {
+      const double ground = target + pressed;
+      if (l.xz.y() - ground > touchdown_band_cm() + t.touchdown_speed * t.servo_lag_seconds) {
+        aim = max(target, ground + touchdown_band_cm());
+      }
+    }
+    track_trapezoid(w.cmd_z, w.cmd_vz, aim, speed, leg_accel, dt);
     w.cmd_z = clamp_to_reach(i, x, w.cmd_z);
     if (is_support(i) && abs(w.cmd_z - target) > kExecCaughtUpCm) {
       caught_up = false;
@@ -4797,36 +4879,6 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       }
     }
     log(line);
-  }
-
-  // Swing clearance: a clear wheel's rim, inside its window, nearer than kSwingFaultCm to the
-  // terrain the probes find under it stops the robot; still there after kSwingFaultSeconds, a
-  // fault.
-  swing_stop_ = false;
-  int swing_leg = kNone;
-  double swing_gap = 0.0;
-  for (int i = 0; i < n; ++i) {
-    ExecWheel &w = wheels_[i];
-    const WheelPlan &p = plan_.wheels[i];
-    if (w.state != WheelState::CLEAR || w.past_edge_cm <= p.d_up || w.past_edge_cm >= p.d_down) {
-      w.swing_low.reset();
-      continue;
-    }
-    const double gap = rim_gap(i, measure.legs[i].wheel_world, m_->radius(i), m_->roll_direction(i),
-                               m_->tyre_width(i), measure.probes);
-    const Verdict verdict = w.swing_low.tick(gap, dt);
-    if (verdict == Verdict::FAULT) {
-      fault(text("'%s' (clear) %.2f cm over the terrain under it, %.1f cm past the edge inside its "
-                 "window, for %.1f s (under %.1f)",
-                 in_.legs[i].name, gap, w.past_edge_cm, w.swing_low.low.seconds, kSwingFaultCm));
-      tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
-      return;
-    }
-    if (verdict == Verdict::HOLD && (!swing_stop_ || gap < swing_gap)) {
-      swing_stop_ = true;
-      swing_leg = i;
-      swing_gap = gap;
-    }
   }
 
   // Phases.

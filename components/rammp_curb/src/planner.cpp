@@ -4416,10 +4416,19 @@ bool Planner::centre_paths_knots(Plan &p, double xf, double x_lift, double x_lan
           }
         }
         std::vector<double> path;
-        if (rate_path(bands, up, down, x0, wish, path, stuck)) {
+        // A bound that asks it forward from where the walk begins on -- a front corner the stance
+        // holds up already, the level-in made standing -- asks no more than it can have walked by
+        // then.
+        std::vector<Vec2d> within = bands;
+        double most = x0;
+        for (int k = 0; k < num_s_; ++k) {
+          most += k > 0 ? up[k] : 0.0;
+          within[k][0] = min(within[k].x(), most);
+        }
+        if (rate_path(within, up, down, x0, wish, path, stuck)) {
           p.x[side] = smooth_centre_path(path, smooth, ds_);
           path_found = true;
-          ground_hold_path(p, at_floor, side, bands, up, down, wish, smooth, hold);
+          ground_hold_path(p, at_floor, side, within, up, down, wish, smooth, hold);
           break;
         }
       }

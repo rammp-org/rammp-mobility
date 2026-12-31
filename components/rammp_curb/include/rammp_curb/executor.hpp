@@ -153,7 +153,8 @@
  *    off asks for a re-fit and a re-plan (take_replan_ask).
  *    Once a wheel has begun to cross (too late to re-plan), a surface further
  *    off than a bias takes up (kMaxPlaneBiasCm, if under terrain_mismatch_cm)
- *    faults.
+ *    faults -- ahead of a wheel that has crossed, taken from the ground that
+ *    wheel stands on: it lands no more, and rolls over what slope there is.
  *    Every wheel planted on a surface standing more than terrain_mismatch_cm
  *    above it faults too. A lifted wheel is carried as much higher as the
  *    higher surface's bias puts it;
@@ -642,6 +643,13 @@ struct ExecLeg {
  * limit, share 0 or less, or any other leg).
  */
 double hip_walk_accel_cm_s2(const ExecLeg &l, double share);
+
+/**
+ * A trapezoid tracker: the command c moving at cv toward target, at most speed, its speed changing
+ * by at most accel -- in ticks: slowed so that it can still stop on the target a tick from now (as
+ * for continuous time, it went past by up to half a tick's braking, 1 cm at 16 fps, and came back).
+ */
+void track_trapezoid(double &c, double &cv, double target, double speed, double accel, double dt);
 
 /**
  * One tick of a command that follows a target, within a rate and a change of rate: Cmd (moving at
@@ -1480,6 +1488,11 @@ private:
   /** The robot has a seat that is measured: not measured, it is lost, not a robot without one. */
   bool is_seat_due() const { return seen_.seat.valid || in_.model.seat.shifts(); }
   void watch_measuring(const char *lost, double dt);
+  /**
+   * The probes on the far side of the wheels that have crossed, taken from the ground each stands
+   * on instead of from the plane: what is there for it to roll over.
+   */
+  void from_where_they_stand(std::span<TerrainProbe> probes) const;
   /** The halted executor's tick: the speed braked to rest, the legs to their targets. */
   void tick_halted(const ExecMeasure &measure, LevelState &level, ExecCommand &out, double dt,
                    bool wheels_measured);
@@ -1521,8 +1534,18 @@ private:
    */
   double walked_distance(int leg, const ExecMeasure &measure, double one_to_one_cm,
                          double to_cm = std::numeric_limits<double>::max()) const;
+  /** Where a centre leg's walk is now (what of it is the same however far ahead is asked). */
+  struct CentreWalk {
+    int side = 0;
+    /** Its fore/aft measured, and the plan's for here (chassis frame, cm). */
+    double x_now = 0.0;
+    double x_here = 0.0;
+    /** It follows its command (walk_tracking), or is starting to. */
+    bool tracking = false;
+  };
+  CentreWalk centre_walk(int leg, const ExecMeasure &measure) const;
   /**
-   * Centre wheel leg's fore/aft (chassis frame, cm; + forward) ahead_cm more travel on, less where
+   * That centre wheel's fore/aft (chassis frame, cm; + forward) ahead_cm more travel on, less where
    * it is now -- at most what it can be, so the wheel is taken to reach any point ahead no later
    * than it can: the walk the plan has from its own point here on (a lag behind the plan's walk is
    * not walk to come; a wheel ahead of the plan's aft walk is taken to stay so), and forward at
@@ -1530,7 +1553,7 @@ private:
    * kTrackingErrorCm), or more than kLagFreeCm off the plan's, is taken not to walk aft at all
    * (stalled, it would not).
    */
-  double walk_ahead(int leg, const ExecMeasure &measure, double ahead_cm) const;
+  double walk_ahead(const CentreWalk &walk, double ahead_cm) const;
   /**
    * The highest the chassis origin may be commanded (world, cm) for support leg leg to still reach
    * its wheel's ground with its preload, leg_margin_ kept, in the attitude ahead; the largest

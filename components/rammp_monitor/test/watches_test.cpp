@@ -60,7 +60,16 @@ TEST_CASE("Monitor.Persist") {
   check_not("a break: false", p.tick(false, 0.01, 0.25));
   check_equal("a break: from 0 again", p.seconds, 0.0);
   check_not("after the break, not yet", p.tick(true, 0.2, 0.25));
+  check_not("... of that first tick only a reading's worth counts", p.tick(true, 0.2, 0.25));
   check("held long enough again", p.tick(true, 0.06, 0.25));
+  // However slow the ticks: once is no fault, twice is.
+  for (const double dt : {1.0 / 240.0, 1.0 / 60.0, 1.0 / 20.0, 1.0 / 16.0, 0.3}) {
+    p.reset();
+    check_not(text("one reading at %.3f s a tick", dt), p.tick(true, dt, kTerrainMismatchSeconds));
+    if (dt > 0.04) {
+      check(text("two at %.3f s", dt), p.tick(true, dt, kTerrainMismatchSeconds));
+    }
+  }
 }
 
 TEST_CASE("Monitor.AttitudeError") {
@@ -465,11 +474,11 @@ TEST_CASE("Monitor.NoNumber") {
   check("no time planned", is_overdue(0.1, nan) && is_overdue(nan, 0.1));
   // A tick of no length anyone knows counts for some; for one that went back, none.
   Persist p;
-  p.tick(true, 0.1, 1.0);
+  p.tick(true, 0.01, 1.0);
   p.tick(true, nan, 1.0);
-  check_equal("a tick of no known length", p.seconds, 0.1 + kUnknownTickSeconds);
+  check_equal("a tick of no known length", p.seconds, 0.01 + kUnknownTickSeconds);
   p.tick(true, -5.0, 1.0);
-  check_equal("one back in time", p.seconds, 0.1 + kUnknownTickSeconds);
+  check_equal("one back in time", p.seconds, 0.01 + kUnknownTickSeconds);
 }
 
 TEST_CASE("Monitor.TheWorstOfThem") {

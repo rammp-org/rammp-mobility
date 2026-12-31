@@ -3831,6 +3831,73 @@ TEST_CASE("Curb.Executor.TerrainOff2cm") {
   }
 }
 
+TEST_CASE("Curb.Executor.FarSlopeOff") {
+  // The far surface's slope found 1 % out, any way: 1.5 cm off its plane by the time the front
+  // wheels are 1.5 m on. They have crossed, and roll over it: no fault, with the rest to come or
+  // with every wheel across and the robot settling. A step on it, short of there, is one still.
+  for (const bool up : {true, false}) {
+    const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", up));
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check("planned", s.is_valid())) {
+      continue;
+    }
+    for (const Vec2d &slope :
+         {Vec2d(0.01, 0.0), Vec2d(-0.01, 0.0), Vec2d(0.01, -0.01), Vec2d(-0.01, -0.01)}) {
+      rammp::curb::ExecDryRunOptions options;
+      options.dt = 1.0 / 60.0;
+      options.load_n_per_cm = 600.0;
+      options.true_far_gradient = slope;
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      check(text("Square %s, the far slope off by %+.0f / %+.0f mm a metre: done, no fault (%s)",
+                 up ? "up" : "down", 1000.0 * slope.x(), 1000.0 * slope.y(), r.fault_why),
+            r.done && !r.faulted);
+    }
+    for (const double step : {4.0, -4.0}) {
+      rammp::curb::ExecDryRunOptions options;
+      options.dt = 1.0 / 60.0;
+      options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &, double) {
+        for (rammp::curb::TerrainProbe &p : m.probes) {
+          p.z += in.terrain.distance_past_edge(p.xy) > 100.0 ? step : 0.0;
+        }
+      };
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      check(text("Square %s, a step of %+.0f cm a metre on: a fault (%s)", up ? "up" : "down", step,
+                 r.fault_why),
+            r.faulted && r.fault_why.find("terrain not as detected") != std::string::npos);
+    }
+  }
+}
+
+TEST_CASE("Curb.Executor.OneBadTrace") {
+  // One trace 12 cm off on one tick is no reason to stop astride a curb, however slow the ticks.
+  const rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+  if (!check("planned", s.is_valid())) {
+    return;
+  }
+  for (const double fps : {60.0, 20.0, 16.0}) {
+    for (const int ticks : {1, 4}) {
+      rammp::curb::ExecDryRunOptions options;
+      options.dt = 1.0 / fps;
+      int bad = 0;
+      options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double) {
+        if (!e.has_crossing_begun() || bad == ticks) {
+          return;
+        }
+        for (rammp::curb::TerrainProbe &p : m.probes) {
+          if (p.leg == kPlanFl && p.ahead_cm > 25.0 && in.terrain.distance_past_edge(p.xy) > 10.0) {
+            p.z += 12.0;
+            ++bad;
+          }
+        }
+      };
+      const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+      check_equal(text("at %.0f a second, %d in a row: faulted (%s)", fps, ticks, r.fault_why),
+                  r.faulted, ticks > 1);
+    }
+  }
+}
+
 TEST_CASE("Curb.Executor.EachWheelOnItsOwnGround") {
   // The far surface not quite where it was detected, by millimetres: all of it, a strip along its
   // edge, more to one side than to the other, or as noise in what is traced. A wheel set down by
@@ -4442,6 +4509,102 @@ TEST_CASE("Curb.Executor.BacksOut") {
     }
   }
   check(text("wheels up where the way back has them down (%d)", down_first), down_first > 0);
+}
+
+TEST_CASE("Curb.Executor.BacksOutOfWhatItHasMade") {
+  // Down these curbs the rear wheels cannot go back up as they came down. With only the fronts down
+  // they have not: the robot goes back.
+  struct Case {
+    double step, approach;
+    Vec2d near_grad, far_grad;
+  };
+  const Case cases[] = {
+      {-6.0, -26.0, Vec2d(0.02, 0.04), Vec2d(0.04, 0.035)},
+      {-6.0, 26.0, Vec2d(0.02, 0.04), Vec2d(0.04, 0.035)},
+      {-10.5, 0.0, Vec2d(0.02, 0.04), Vec2d(-0.02, -0.015)},
+  };
+  for (const Case &c : cases) {
+    const std::string what = text("%.1f cm down at %.0f deg", -c.step, c.approach);
+    const rammp::curb::PlannerInput in =
+        plan_on(plan_terrain(c.step, c.approach, c.near_grad, c.far_grad));
+    const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+    if (!check(what + ": planned", s.is_valid())) {
+      continue;
+    }
+    const double at = max(s.wheels[kPlanFl].s_loaded, s.wheels[kPlanFr].s_loaded) + 2.0;
+    rammp::curb::CurbSchedule back;
+    std::string why;
+    check_not(what + ": from the end of it, not",
+              rammp::curb::back_out_plan(in, s, s.samples.back().s, back, why));
+    check(text("%s: with the fronts down (%s)", what, why),
+          rammp::curb::back_out_plan(in, s, at, back, why));
+    rammp::curb::ExecDryRunOptions options;
+    options.max_seconds = 90.0;
+    options.turn_about_at_cm = {at};
+    const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, options);
+    check(text("%s: it goes back (%s%s)", what, r.turn_refused, r.fault_why),
+          r.turned_about == 1 && r.done && !r.faulted);
+    check(text("%s: on its wheels all the way (%.2f cm inside them)", what, r.min_margin_level_cm),
+          r.min_margin_level_cm >= 0.5 * in.tuning.min_stability_margin);
+  }
+}
+
+TEST_CASE("Curb.Executor.SentOnWithNoSpeedMeasured") {
+  // Sent back, and on again, by a host that measures no speed: from rest, not from the speed the
+  // plan was entered at.
+  rammp::curb::PlannerInput in = plan_on(plan_scenario("Square", true));
+  in.entry_speed_cm_s = 25.0;
+  in.on_the_move = true;
+  const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+  if (!check("planned", s.is_valid())) {
+    return;
+  }
+  rammp::curb::ExecDryRunOptions options;
+  options.dt = 1.0 / 60.0;
+  options.max_seconds = 90.0;
+  options.turn_about_at_cm = {0.5 * s.samples.back().s, -1e9};
+  double was = 0.0, most = 0.0;
+  options.mismeasure = [&](rammp::curb::ExecMeasure &m, const Executor &e, double time) {
+    m.speed_valid = false;
+    m.speed_cm_s = 0.0f;
+    const double now = abs(e.get_diag().command);
+    most = time < 0.1 ? 0.0 : max(most, now - was); // (it begins at its entry speed)
+    was = now;
+  };
+  const rammp::curb::ExecDryRunResult r = rammp::curb::exec_dry_run(in, s, options);
+  check(text("back and on again (%d; %s%s)", r.turned_about, r.turn_refused, r.fault_why),
+        r.turned_about == 2 && r.done);
+  check(text("its speed command never jumps up (%.1f cm/s in a tick)", most),
+        most <= in.tuning.acceleration * options.dt + 0.5);
+}
+
+TEST_CASE("Curb.Planner.LevelsInWithTheFrontsHeld") {
+  // Standing in a drive stance that holds the front corners up, close enough that it levels in
+  // where it stands: the centre wheels walk forward from there under them, as soon as they can --
+  // they cannot be there already.
+  for (const double step : {9.0, 12.0, 15.0}) {
+    for (const double approach : {0.0, 10.0}) {
+      rammp::curb::PlannerInput in = plan_on(plan_terrain(step, approach));
+      in.model.center_of_mass = Vec3d(-4.0, 0.0, 12.0);
+      for (const int leg : {kPlanFl, kPlanFr}) {
+        rammp::curb::PlannerLeg &l = in.legs[leg];
+        l.off_ground = true;
+        l.measured =
+            Vec2d(in.model.legs[leg].four_bar.x_at(l.measured.y() + 6.0), l.measured.y() + 6.0);
+      }
+      for (const int leg : {kPlanCl, kPlanCr}) {
+        in.legs[leg].measured[0] = 5.0;
+      }
+      const std::string what = text("%.0f cm at %.0f deg", step, approach);
+      const rammp::curb::CurbSchedule s = rammp::curb::plan_crossing(in);
+      if (!check(text("%s: planned (%s)", what, s.is_valid() ? "" : s.summary), s.is_valid())) {
+        continue;
+      }
+      check(what + ": level", s.plan_class == rammp::curb::PlanClass::LEVEL);
+      const rammp::curb::ExecDryRunResult r = exec_disturbed(what, in, s, {});
+      check(text("%s: done, no fault (%s)", what, r.fault_why), r.done && !r.faulted);
+    }
+  }
 }
 
 TEST_CASE("Curb.Executor.BacksOutAnywhere") {

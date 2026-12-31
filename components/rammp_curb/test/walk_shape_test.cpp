@@ -400,3 +400,30 @@ TEST_CASE("Curb.WalkShape.Hips") {
           most < 0.3);
   }
 }
+
+TEST_CASE("Curb.Executor.CommandStopsOnItsTarget") {
+  // A height command goes to where it is sent and stops there, however slow the ticks: planned as
+  // if there were none, it went a centimetre past at 16 a second and came back.
+  for (const double fps : {15.0, 16.0, 30.0, 60.0, 240.0}) {
+    for (const double target : {0.3, 2.0, 7.7, 20.0}) {
+      constexpr double speed = 30.0, accel = 250.0;
+      const double dt = 1.0 / fps;
+      double at = 0.0, rate = 0.0, past = 0.0, hardest = 0.0, time = 0.0;
+      while (time < 5.0 && !(at == target && rate == 0.0)) {
+        const double was = rate;
+        track_trapezoid(at, rate, target, speed, accel, dt);
+        past = max(past, at - target);
+        hardest = max(hardest, abs(rate - was) / dt);
+        time += dt;
+      }
+      const std::string what = text("%.1f cm at %.0f a second", target, fps);
+      check(text("%s: not past it (%.3f cm)", what, past), past < 1e-9);
+      // (The last tick both stops short of the target and is on it.)
+      check(text("%s: no harder than told (%.0f)", what, hardest), hardest <= 2.02 * accel);
+      const double ideal = target >= speed * speed / accel ? target / speed + speed / accel
+                                                           : 2.0 * sqrt(target / accel);
+      check(text("%s: there in %.3f s, %.3f at the least", what, time, ideal),
+            time < ideal + 4.0 * dt);
+    }
+  }
+}
