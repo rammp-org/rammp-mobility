@@ -4,18 +4,21 @@
 // On the made-up robot and curbs of made_up_robot.hpp: no robot's own.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1509,6 +1512,30 @@ TEST_CASE("Curb.Planner.PlanInStep") {
   }
   check("one that is not wanted is not made",
         rammp::clock_seconds() - launched < 0.0002 * sync.plan_ms);
+  // Given up while it is made, it stops when it sees that: long before it would have been done.
+  rammp::curb::PlannerInput hard = plan_on(plan_scenario("RoadRises", true));
+  hard.tuning.max_planned_tilt_deg = 6.0f;
+  double from = rammp::clock_seconds();
+  const rammp::curb::CurbSchedule whole = rammp::curb::plan_crossing(hard);
+  const double takes = rammp::clock_seconds() - from;
+  hard.given_up = std::make_shared<const std::atomic<bool>>(true);
+  const rammp::curb::CurbSchedule none = rammp::curb::plan_crossing(hard);
+  check(text("given up before it is begun: no plan (%s)", none.summary),
+        whole.is_valid() && !none.is_valid() && none.plan_work == 0);
+  rammp::Threads threads(1);
+  rammp::Workers::use(&threads);
+  {
+    rammp::curb::PlanTask task;
+    task.launch(hard);
+    while (rammp::clock_seconds() - from < 1.2 * takes) {
+      std::this_thread::yield();
+    }
+    from = rammp::clock_seconds();
+  }
+  const double stopped = rammp::clock_seconds() - from;
+  rammp::Workers::use(nullptr);
+  check(text("given up on its way: %.0f ms of %.0f", 1000.0 * stopped, 1000.0 * takes),
+        stopped < 0.5 * takes);
 }
 
 TEST_CASE("Curb.Planner.DamagedInputRefused") {
@@ -7058,8 +7085,14 @@ TEST_CASE("Curb.Planner.ForksPlanTheSame") {
   if (!check_there("Curb.PlanForks", forks)) {
     return;
   }
+  // (On threads: a program that does one piece of work after the other makes no forks.)
+  rammp::Threads threads(2);
+  rammp::Workers::use(&threads);
   const int was = static_cast<int>(forks->number());
-  const OnExit at_end14([&] { forks->set_number(was); });
+  const OnExit at_end14([&] {
+    forks->set_number(was);
+    rammp::Workers::use(nullptr);
+  });
   struct Case {
     const char *id;
     bool up;

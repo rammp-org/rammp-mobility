@@ -147,7 +147,9 @@ rammp::Setting<int> setting_choreography(
 rammp::Setting<float> setting_choreography_front(
     "Curb.ChoreographyFrontCm", 12.0f,
     "Where the centre wheels stand (cm ahead of the chassis origin) while a front corner is off "
-    "the ground: the support's front edge under the mass. Bounded by how far forward the centre "
+    "the ground: the support's front edge under the mass. Less where the drive stance has them (a "
+    "stance with them 3 cm forward walks them 3 cm less far; so with Rear, Lift and Land too, "
+    "which are tuned as such). Bounded by how far forward the centre "
     "legs reach with the chassis still inside its corner legs' corridor; tune per robot, on "
     "inputs recorded from it.");
 rammp::Setting<float> setting_choreography_rear(
@@ -555,7 +557,8 @@ rammp::Setting<int> setting_plan_forks(
     "in the order one at a time takes them, so the plan is the same, only sooner, wherever no work "
     "budget decides (PlanWorkBudget, the slowed tilt search's, the grid budget): the work counted "
     "-- the plans taken, a fork reading the memos as they were when it was made -- is not one at a "
-    "time's, though it is the same from run to run. 1 (or 0): one at a time, as before.");
+    "time's, though it is the same from run to run. 1 (or 0): one at a time -- and so where the "
+    "program does one piece of work after the other anyhow (no rammp::Workers of its own).");
 
 int plan_forks() { return clamp(setting_plan_forks.get(), 1, 32); }
 
@@ -3053,9 +3056,12 @@ private:
   void join(Planner &f, bool taken) const;
   /**
    * How many forks to make at once here (1: none; never in a fork, nor
-   * in the tilt search made slower, whose attempts are counted).
+   * in the tilt search made slower, whose attempts are counted; nor where the program does one piece
+   * of work after the other: a plan made ahead of the one it needs is then only more to wait for).
    */
-  int forks_now() const { return is_fork() || slow_tilt_ ? 1 : plan_forks(); }
+  int forks_now() const {
+    return is_fork() || slow_tilt_ || Workers::current().one_by_one() ? 1 : plan_forks();
+  }
 };
 
 std::unique_ptr<Planner> Planner::fork() const {
@@ -8812,7 +8818,7 @@ bool Planner::stopped() const {
   if (!stopped_why_.empty()) {
     return true;
   }
-  if (give_up_ && give_up_->load(std::memory_order_acquire)) {
+  if ((give_up_ && give_up_->load(std::memory_order_acquire)) || in_.is_given_up()) {
     stopped_why_ = "no longer wanted";
     return true;
   }
@@ -8953,6 +8959,11 @@ bool is_better_plan(const CurbSchedule &a, const CurbSchedule &b) {
 
 static CurbSchedule plan_crossing_on(const PlannerInput &in,
                                      const std::atomic<bool> *give_up = nullptr) {
+  if ((give_up && give_up->load(std::memory_order_acquire)) || in.is_given_up()) {
+    CurbSchedule none;
+    none.summary = "no longer wanted";
+    return none;
+  }
   // The plan's samples laid on the terrain (anchor_plan_origin): where the robot stands no longer
   // decides where they fall against the edge. A plan sampled every centimetre still turns on where
   // its samples fall, so it is made twice, side by side -- the edge on a sample, and half a sample
@@ -9056,14 +9067,14 @@ static CurbSchedule plan_crossing_at_seat_height(const PlannerInput &in,
     // No longer wanted: neither is.
     if (whole_task.is_valid()) {
       drop_whole.store(true, std::memory_order_release);
-      whole_task.wait();
+      whole_task.drop();
     }
     return out;
   }
   if (out.is_valid()) {
     if (whole_task.is_valid()) {
       drop_whole.store(true, std::memory_order_release);
-      whole_task.wait();
+      whole_task.drop();
     }
     out.lines.push_back(
         text("the seat planned over %.0f%% of its forward reach (to %.1f cm; SeatTravel)",
@@ -9174,7 +9185,7 @@ CurbSchedule plan_crossing(const PlannerInput &in) {
   if (first.is_valid()) {
     if (low_task.is_valid()) {
       give_up.store(true, std::memory_order_release);
-      low_task.wait();
+      low_task.drop();
     }
     first.lines.push_back(
         text("the seat held at %.1f cm (its reach there %+.1f..%+.1f cm), not the fallback's %.1f",

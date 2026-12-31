@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -370,6 +372,12 @@ struct PlannerInput {
   bool try_no_walk = true;
   bool try_knots = true;
   bool try_search = true;
+  /**
+   * Set, by whoever asked, once the plan is no longer wanted: what makes it then stops as soon as
+   * it looks, with a refusal nobody keeps (is_given_up). Null: it is wanted to the end.
+   */
+  std::shared_ptr<const std::atomic<bool>> given_up;
+  bool is_given_up() const { return given_up && given_up->load(std::memory_order_acquire); }
 };
 
 /** The furthest (cm) from its chassis a robot's wheel is taken to be, and the longest crossing that
