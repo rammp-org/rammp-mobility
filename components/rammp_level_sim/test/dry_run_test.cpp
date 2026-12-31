@@ -5123,6 +5123,86 @@ TEST_CASE("Level.DryRun.LosesItsAttitudeOverACrest") {
         lost <= off + 0.5);
 }
 
+// Catches: a carried wheel drawn up at the foot of a ramp, faster than its leg goes, taken out of
+// the standing legs' rate: they stood nearly still, and the base went as far off as the ramp.
+TEST_CASE("Level.DryRun.DrawnUpAtTheFootOfARamp") {
+  const Kit kit = drive_pairs();
+  for (const double hz : {16.0, 60.0, 240.0}) {
+    const auto peak_at = [&](double up_deg) {
+      Options options = make_options(kit, 0);
+      options.frame_seconds = 1.0 / hz;
+      options.speed_cm_s = 40.0;
+      options.max_seconds = 16.0;
+      options.leg_loads = true;
+      options.keep_trace = true;
+      const double foot = -200.0 * tan(deg_to_rad(5.0));
+      const std::vector<Vec2d> ramp = {Vec2d(100.0, 0.0), Vec2d(300.0, foot),
+                                       Vec2d(1100.0, foot + 800.0 * tan(deg_to_rad(up_deg)))};
+      const Result result = sim::run(kit.robot, sim::profile(ramp), options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 2.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      return peak;
+    };
+    const double peak = peak_at(8.0);
+    check(text("5 deg down, then 8 up, %.0f Hz: %.1f deg off level at most", hz, peak), peak < 4.0);
+  }
+}
+
+// Catches: a leg the robot stands on from the start, higher than the others, taken for a carried
+// one that bears, and drawn up from under it.
+TEST_CASE("Level.DryRun.StandsOnWhatBearsFromTheStart") {
+  for (const double step : {5.0, -8.0}) {
+    for (const double edge : {22.0, -22.0}) {
+      Kit kit = six_wheel();
+      for (int leg = 0; leg < count(kit.robot.legs); ++leg) {
+        const bool past = kit.robot.legs[leg].xy.x() > edge;
+        kit.robot.legs[leg].stance_z += 0.5 * (past ? step : -step);
+      }
+      Options options = make_options(kit, 0);
+      options.speed_cm_s = 0.0;
+      options.max_seconds = 8.0;
+      options.leg_loads = true;
+      options.enabled_at_start = false;
+      options.events.push_back(make_event(1.0, Event::ENABLE));
+      options.keep_trace = true;
+      const Result result = sim::run(
+          kit.robot, [&](double x, double) { return step * clamp((x - edge) / 3.0, 0.0, 1.0); },
+          options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 1.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      check(text("astride %+.0f cm at %+.0f: switched on, %.2f deg off level at most", step, edge,
+                 peak),
+            peak < 0.3);
+    }
+  }
+}
+
+// Catches: an attitude that comes back while the correction is given up for want of it, the ground
+// steered for the one from before: read as a divergence, and the base given up for good.
+TEST_CASE("Level.DryRun.AttitudeBackOnItsWayOut") {
+  const double top = 400.0 * tan(deg_to_rad(8.0));
+  const std::vector<Vec2d> crest = {Vec2d(100.0, 0.0), Vec2d(500.0, top), Vec2d(900.0, 0.0),
+                                    Vec2d(1500.0, 0.0)};
+  const Kit kit = six_wheel();
+  for (const double lost_at : {6.0, 7.0, 8.0}) {
+    for (const double lost_for : {2.5, 3.0, 3.5, 4.0}) {
+      Options options = make_options(kit, 0);
+      options.speed_cm_s = 60.0;
+      options.max_seconds = 25.0;
+      options.events.push_back(make_event(lost_at, Event::ATTITUDE_LOSS, lost_for));
+      const Result result = sim::run(kit.robot, sim::profile(crest), options);
+      check_not(text("lost at %.0f s for %.1f: no divergence", lost_at, lost_for),
+                result.ever_faulted);
+    }
+  }
+}
+
 // Catches: a jogged linkage read as ground by the law. The centre legs' height jogged up and down
 // under a robot levelled on a 6 deg grade, standing on its centre and rear legs: with who stands
 // judged from the ground the stance rests on (as a plant gives it by the robot's centre of mass)

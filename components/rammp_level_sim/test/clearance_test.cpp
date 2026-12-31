@@ -669,6 +669,9 @@ TEST_CASE("Level.Clear.ACarriedWheelThatBearsIsOnTheGround") {
     // (As it was: 0.02 cm a cm, which keeps 12 cm of clearance written off for six metres.)
     Clearance slow;
     slow.tuning.bear_forget_spans = 0.0;
+    // (Clear of the ground once: one that bears from the start is one the robot stands on.)
+    loads(0.0, 500.0);
+    slow.tick(legs, in, 2.5, dt);
     loads(300.0, 500.0);
     for (int index = 0; index < 300; ++index) {
       slow.tick(legs, in, 2.5, dt);
