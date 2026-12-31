@@ -575,7 +575,7 @@ TEST_CASE("Curb.Terrain.Refuse.Ramp10") {
     z = clamp((p.x() - 180.0) * tand(10.0), 0.0, 15.0);
     return true;
   };
-  check_refusal("10 deg ramp", g, "ramp");
+  check_refusal("10 deg ramp", g, "no step within");
   // A steep one is seen as a jump, but its face is too wide.
   TestGround steep;
   steep.custom = [](const Vec2d &p, double &z) {
@@ -592,7 +592,7 @@ TEST_CASE("Curb.Terrain.Refuse.Crown2pc") {
     z = -0.02 * abs(p.x() - 100.0);
     return true;
   };
-  check_refusal("2 % crown", g, "changes slope");
+  check_refusal("2 % crown", g, "no step within");
 }
 
 TEST_CASE("Curb.Terrain.Refuse.StepTooSmallAtOneTrack") {
@@ -689,6 +689,102 @@ TEST_CASE("Curb.Terrain.Refuse.SomethingInTheWay") {
       }
     }
   }
+}
+
+TEST_CASE("Curb.Terrain.Refuse.SomethingOnTheFarSide") {
+  // On the far side something thin is one sample, a spike in the scan for edges, and what stands
+  // just behind the face takes its lane out of the edge line: in the way all the same.
+  for (const double step : {12.0, -12.0}) {
+    for (const double wide : {3.0, 5.0, 8.0}) {
+      for (const double past : {10.0, 40.0, 100.0}) {
+        TestGround g;
+        g.far_z = step;
+        g.bumps.push_back(
+            {Vec2d(180.0 + past, -0.5 * wide), Vec2d(180.0 + past + wide, 0.5 * wide), 90.0});
+        const std::string what =
+            text("a %.0f cm pole %.0f cm past a step of %+.0f", wide, past, step);
+        Terrain t;
+        std::string why;
+        TerrainFitInput in = stand_robot(g, Vec2d{}, 0.0);
+        in.far_depth_need = FarDepthNeed{90.0f, 50.0f, 30.0f};
+        check_not(text("%s: refused (%s)", what, why), fit(g, in, t, why));
+      }
+    }
+  }
+  for (const double behind : {2.0, 2.5, 3.0, 3.5}) {
+    TestGround g;
+    g.far_z = 12.0;
+    g.bumps.push_back({Vec2d(180.0 + behind, -8.0), Vec2d(210.0, 8.0), 40.0});
+    Terrain t;
+    std::string why;
+    TerrainFitInput in = stand_robot(g, Vec2d{}, 0.0);
+    in.far_depth_need = FarDepthNeed{90.0f, 50.0f, 30.0f};
+    check_not(text("a bin %.1f cm behind the face: refused (%s)", behind, why), fit(g, in, t, why));
+  }
+}
+
+TEST_CASE("Curb.Terrain.Fit.RoundedNose") {
+  // Going down off a curb with a rounded nose: that is its face, not the ground bending.
+  for (const double radius : {2.5, 3.0, 3.5}) {
+    for (const double dist : {180.0, 180.9, 181.7}) {
+      TestGround g;
+      g.custom = [&](const Vec2d &p, double &z) {
+        const double d = p.x() - dist;
+        z = d >= 0.0       ? 0.0
+            : d <= -radius ? 15.0
+                           : 15.0 - radius + sqrt(radius * radius - (d + radius) * (d + radius));
+        return true;
+      };
+      Terrain t;
+      std::string why;
+      check(text("a nose of %.1f cm, %.1f cm ahead (%s)", radius, dist, why),
+            fit(g, stand_robot(g, Vec2d{}, 0.0), t, why));
+    }
+  }
+}
+
+TEST_CASE("Curb.Terrain.Fit.GutterPan") {
+  // A road that falls to the face over the last 30 to 45 cm alone.
+  for (const double wide : {30.0, 45.0}) {
+    for (const double fall : {0.03, wide < 40.0 ? 0.05 : 0.02}) {
+      TestGround g;
+      g.custom = [&](const Vec2d &p, double &z) {
+        const double before = 180.0 - p.x();
+        z = before <= 0.0 ? 12.0 : -fall * max(0.0, wide - before);
+        return true;
+      };
+      Terrain t;
+      std::string why;
+      check(text("a pan %.0f cm wide that falls %.0f %% (%s)", wide, 100.0 * fall, why),
+            fit(g, stand_robot(g, Vec2d{}, 0.0), t, why));
+    }
+  }
+}
+
+TEST_CASE("Curb.Terrain.Fit.LastSamplesMissing") {
+  // The last samples of a lane have too few after them to say whether the ground ends there.
+  int tried = 0;
+  for (double cut = 420.0; cut > 300.0; cut -= 1.0) {
+    int missing = 0;
+    TestGround g;
+    g.custom = [&](const Vec2d &p, double &z) {
+      z = p.x() >= 180.0 ? 15.0 : 0.0;
+      const bool gone = p.x() > cut && abs(p.y()) < 2.0;
+      missing += gone;
+      return !gone;
+    };
+    Terrain t;
+    std::string why;
+    check(text("a curb (%s)", why), fit(g, stand_robot(g, Vec2d{}, 0.0), t, why));
+    if (missing > 0 && missing <= kEdgePersistSamples) {
+      ++tried;
+      check_not(text("no second edge for the last %d missing", missing), t.far_depth_observed);
+    } else if (missing > 3 * kEdgePersistSamples) {
+      check("one where it ends", t.far_depth_observed);
+      break;
+    }
+  }
+  check("tried", tried > 0);
 }
 
 TEST_CASE("Curb.Terrain.Refuse.Ledge") {
