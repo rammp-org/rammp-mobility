@@ -393,6 +393,44 @@ TEST_CASE("Curb.Terrain.Fit.OutlierLane") {
   check_equal("the far depth is the view's, not the object's", t.far_depth_cm, 215.0f, 2.0f);
 }
 
+TEST_CASE("Curb.Terrain.Fit.NoiseSeesNoSecondEdge") {
+  // The far side's line starts from samples 2 cm apart: 2 mm of noise is no slope there, and so no
+  // second edge further on.
+  int cut = 0;
+  for (int seed = 1; seed <= 60; ++seed) {
+    TestGround g = angled(10.0);
+    g.noise_cm = 0.2;
+    g.noise = Random(seed);
+    Terrain t;
+    std::string why;
+    if (!check(text("seed %d (%s)", seed, why), fit(g, stand_robot(g, Vec2d{}, 0.0), t, why))) {
+      continue;
+    }
+    cut += t.far_depth_observed ? 1 : 0;
+  }
+  check_equal("fits that saw a second edge where there is none", cut, 0);
+}
+
+TEST_CASE("Curb.Terrain.FlatIsCheap") {
+  // Most looks find no curb at all, and find it from the two outer tyre tracks.
+  std::string why;
+  Terrain t;
+  TerrainFitReport report;
+  TestGround curb;
+  check("a curb", fit(curb, stand_robot(curb, Vec2d{}, 0.0), t, why, &report));
+  const int all = report.traces;
+  for (const double grade : {0.0, 5.0}) {
+    TestGround g;
+    g.near_g = g.far_g = slope(grade, dir(0.0));
+    g.near_z = g.far_z = 0.0;
+    check_not(text("nothing ahead on %.0f deg", grade),
+              fit(g, stand_robot(g, Vec2d{}, 0.0), t, why, &report));
+    check(text("... and says so: '%s'", why), why.find("no step within") != std::string::npos);
+    check(text("... in %d traces, against %d for a curb", report.traces, all),
+          report.traces * 2 < all);
+  }
+}
+
 TEST_CASE("Curb.Terrain.Fit.LeaningFace") {
   // A face that leans back into view, 15 cm over 1.6 cm, both ways, the robot a little off square
   // so that every lane's samples fall at another place on it: the edge is where the face is halfway
@@ -618,6 +656,59 @@ TEST_CASE("Curb.Terrain.Refuse.StandingAcross") {
   Terrain t;
   std::string why;
   check(text("a second look does not check the wheels (%s)", why), fit(hole, in, t, why));
+}
+
+TEST_CASE("Curb.Terrain.Refuse.SomethingInTheWay") {
+  // One lane may miss the edge the others make, but not because something stands there: between the
+  // tyre tracks the robot would drive into it.
+  struct Case {
+    const char *what;
+    Vec2d lo, hi;
+    double height;
+    bool fits;
+  };
+  const Case cases[] = {
+      {"a post on the centre line, short of the curb", Vec2d(140.0, -4.0), Vec2d(148.0, 4.0), 90.0,
+       false},
+      {"a box on the +Y middle lane", Vec2d(150.0, 11.0), Vec2d(162.0, 19.0), 12.0, false},
+      {"a post at the edge, on the curb", Vec2d(176.0, -4.0), Vec2d(190.0, 4.0), 90.0, false},
+      {"a lid 3 cm high", Vec2d(150.0, -4.0), Vec2d(162.0, 4.0), 3.0, true},
+      {"a hole", Vec2d(150.0, -4.0), Vec2d(162.0, 4.0), -10.0, true},
+      {"a post beside the robot", Vec2d(140.0, 38.0), Vec2d(148.0, 42.0), 90.0, true},
+  };
+  for (const double step : {15.0, -15.0}) {
+    for (const Case &c : cases) {
+      TestGround g;
+      g.far_z = step;
+      g.bumps.push_back({c.lo, c.hi, c.height});
+      const std::string what = text("%s, %+.0f cm", c.what, step);
+      if (c.fits) {
+        check_fit(what.c_str(), g);
+      } else {
+        check_refusal(what.c_str(), g, "between the tyre tracks");
+      }
+    }
+  }
+}
+
+TEST_CASE("Curb.Terrain.Refuse.Ledge") {
+  // Two steps too close together for a wheel to stand between them are not one.
+  for (const double sign : {1.0, -1.0}) {
+    for (const double ledge : {4.0, 5.0}) {
+      for (const double x : {0.0, 0.7, 1.3}) {
+        TestGround g;
+        g.far_z = sign * 6.0;
+        g.far_depth = ledge;
+        g.beyond_z = sign * 15.0;
+        const std::string what =
+            text("%+.0f cm, %.0f cm on another %+.0f", sign * 6.0, ledge, sign * 9.0);
+        const TerrainFitInput in = stand_robot(g, Vec2d(x, 0.0), 0.0);
+        Terrain t;
+        std::string why;
+        check_not(text("%s: not taken for one step (%s)", what, why), fit(g, in, t, why));
+      }
+    }
+  }
 }
 
 // --- the legacy profile and the approach's second looks -------------------------------

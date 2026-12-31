@@ -227,6 +227,21 @@ struct Lane {
   double end_t = 0.0;
 };
 
+/** Whether all of a lane is seen, and one straight line to within off (cm). */
+bool is_plain(const Lane &lane, double off) {
+  const int last = count(lane.t) - 1;
+  if (last < 1) {
+    return false;
+  }
+  const double rise = (lane.z[last] - lane.z[0]) / (lane.t[last] - lane.t[0]);
+  for (int k = 0; k <= last; ++k) {
+    if (!lane.hit[k] || !(abs(lane.z[k] - lane.z[0] - rise * (lane.t[k] - lane.t[0])) < off)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Samples k+1 .. K+kEdgePersistSamples missing too (as far as the scan goes): the surface falls out
  * of view at k, rather than one trace missing.
@@ -389,7 +404,8 @@ void scan_far_side(Lane &l, const TerrainFitInput &in, const Frame &f, Tracer &t
     stz += l.t[k] * l.z[k];
   };
   auto predict = [&](double t) {
-    if (n < 2.0) {
+    // (Over the first few, 2 cm apart, a slope is their noise, drawn out: their mean.)
+    if (n < kFarSlopeSamples) {
       return n > 0.0 ? sz / n : 0.0;
     }
     const double det = n * stt - st * st;
@@ -629,7 +645,14 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
   lanes.resize(num_lanes);
   const double t0 = x_rear - kLaneMarginCm;
   const double t1 = x_front + in.detect_range_cm;
-  for (int l = 0; l < num_lanes; ++l) {
+  // The outermost tyre tracks first: with no step along either there is none to cross, and most
+  // looks -- those of a robot that looks for a curb as it drives -- find just that.
+  bool plain = true;
+  for (const int l : {track_lanes[0], track_lanes[1], 0, 2, 3, 4, 6}) {
+    if (l == 0 && plain) {
+      out_why = text("no step within %.0f cm ahead", in.detect_range_cm);
+      return false;
+    }
     Lane &lane = lanes[l];
     lane.offset = offsets[l];
     for (double t = t0; t <= t1 + 1e-6; t += kDetectSampleCm) {
@@ -643,6 +666,7 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     while (lane.scan_from < count(lane.t) && lane.t[lane.scan_from] < x_rear) {
       ++lane.scan_from;
     }
+    plain = plain && is_plain(lane, 0.5 * in.min_step_height_cm);
   }
 
   // The ground under the robot: under each wheel, a 3 x 3 grid over the
@@ -804,6 +828,24 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     line = best_line;
     std::erase(used, best_drop);
     rep.dropped_lane = best_drop;
+    // Not where something stands in the robot's way, though: what rises short of the edge, or over
+    // the far side. (A gap in the curb it passes over; the outermost lanes run beside it.)
+    if (best_drop > track_lanes[0] && best_drop < track_lanes[1]) {
+      const Lane &odd = lanes[best_drop];
+      const double edge_at = dot(line.normal, line.centre - in.origin - f.side * odd.offset) /
+                             dot(line.normal, f.heading);
+      double step = 0.0;
+      for (const int l : used) {
+        step += lanes[l].drop ? 0.0 : lanes[l].jump / count(used);
+      }
+      const double stands = odd.edge_t < edge_at ? odd.jump : odd.jump - max(0.0, step);
+      if (!odd.drop && stands > kPassedOverCm) {
+        out_why = text("something %.0f cm high stands %.0f cm ahead of the front wheels, between "
+                       "the tyre tracks (the %s lane)",
+                       stands, odd.edge_t - x_front, lane_name(best_drop, num_lanes));
+        return false;
+      }
+    }
   }
   for (const int l : used) {
     lanes[l].used = true;
@@ -953,6 +995,21 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     return false;
   }
   t.far_side = far_side;
+
+  // One step, not two close together: past the widest face there is, each lane is on the far side.
+  for (const int l : used) {
+    const Lane &lane = lanes[l];
+    const Vec2d p = f.at(lane.offset, lane.edge_t + kMaxFaceWidthCm / nh);
+    double z = 0.0;
+    if (!lane.drop && trace(p, z) && abs(z - far_side.height_at(p)) > in.max_plane_residual_cm) {
+      out_why =
+          text("a ledge, not a step: %.0f cm past the edge the ground is %+.1f cm off the far "
+               "surface on the %s lane",
+               kMaxFaceWidthCm, z - far_side.height_at(p), lane_name(l, num_lanes));
+      out_terrain = Terrain();
+      return false;
+    }
+  }
 
   // The step along the stretch of edge the robot's footprint crosses:
   // one sign, and within the limits at both ends.

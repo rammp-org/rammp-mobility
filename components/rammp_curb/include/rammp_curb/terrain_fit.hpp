@@ -74,6 +74,13 @@ constexpr float kFarPastEdgeCm = 4.0f;
 constexpr float kMaxFaceWidthCm = 3.0f;
 constexpr float kFaceOnPlaneCm = 0.5f;
 /**
+ * Of the lanes between the outermost tyre tracks one may miss the edge the others make -- a chip, a
+ * drain -- unless what is there stands higher than this (cm): the robot would drive into it.
+ */
+constexpr float kPassedOverCm = 4.0f;
+/** The far side's slope along a lane is taken from no fewer samples than this. */
+constexpr double kFarSlopeSamples = 5.0;
+/**
  * The edge line needs this many lanes' edges, the lanes along both outermost tyre tracks among
  * them; it may drop one lane that does not fit.
  */
