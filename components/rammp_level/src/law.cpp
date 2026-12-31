@@ -850,8 +850,9 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
     }
     if (any_stands && count(state.sag_cm) == count(legs) &&
         fit_plane(xy, state.sag_cm, use, roll, plane_deg, height_cm)) {
+      const PlaneRise rise_of(plane_deg);
       for (ClearancePoint &point : points) {
-        point.underside_z -= plane_rise(point.xy, true, plane_deg) + height_cm;
+        point.underside_z -= rise_of(point.xy, true) + height_cm;
       }
     }
   }
@@ -888,14 +889,14 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
       Vec2 plane_deg = Vec2{};
       Real height_cm = 0.0;
       if (contains(use, true) && fit_plane(xy, state.sag_cm, use, roll, plane_deg, height_cm)) {
+        const PlaneRise rise_of(plane_deg);
         for (int index = 0; index < count(legs); ++index) {
           LegReach &leg = legs[index];
           if (!leg.support) {
             // The chassis sits lower by the plane of the standing
             // legs' sag; the carried wheel hangs where its own
             // joint has it.
-            leg.ground_rise_cm +=
-                max(0.0, plane_rise(leg.xy, true, plane_deg) + height_cm - state.sag_cm[index]);
+            leg.ground_rise_cm += max(0.0, rise_of(leg.xy, true) + height_cm - state.sag_cm[index]);
           }
         }
       }

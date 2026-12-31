@@ -947,4 +947,21 @@ inline Real plane_rise(const Vec2 &xy, bool roll, const Vec2 &deg) {
   const Real pitch = xy.x() * tan(deg_to_rad(deg.x()));
   return roll ? pitch + xy.y() * tan(deg_to_rad(deg.y())) : pitch;
 }
+
+/** plane_rise for many points of one plane, the same to the last bit: its two tangents, which are
+ *  most of what a point costs, taken once. */
+class PlaneRise {
+public:
+  explicit PlaneRise(const Vec2 &deg)
+      : pitch_(tan(deg_to_rad(deg.x())))
+      , roll_(tan(deg_to_rad(deg.y()))) {}
+  Real operator()(const Vec2 &xy, bool roll) const {
+    const Real pitch = xy.x() * pitch_;
+    return roll ? pitch + xy.y() * roll_ : pitch;
+  }
+
+private:
+  Real pitch_;
+  Real roll_;
+};
 } // namespace rammp::level

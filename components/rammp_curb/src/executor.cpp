@@ -1941,8 +1941,28 @@ Executor::PlanAt Executor::between(double s_at) const {
   return out;
 }
 
+double Executor::plan_height_at(double s_at) const {
+  const int last = count(plan_.samples) - 1;
+  const double u = clamp(s_at / plan_.sample_cm, 0.0, static_cast<double>(last));
+  const int k = clamp(floor_to_int(u), 0, last - 1);
+  const ScheduleSample &p0 = plan_.samples[k];
+  return lerp(p0.b, plan_.samples[k + 1].b, p0.stop ? 1.0 : u - k) + turned_rise(s_at);
+}
+
+double Executor::plan_centre_x_at(int side, double s_at) const {
+  const int last = count(plan_.samples) - 1;
+  const double u = clamp(s_at / plan_.sample_cm, 0.0, static_cast<double>(last));
+  const int k = clamp(floor_to_int(u), 0, last - 1);
+  const ScheduleSample &p0 = plan_.samples[k];
+  return lerp(p0.x[side], plan_.samples[k + 1].x[side], p0.stop ? 1.0 : u - k);
+}
+
 double Executor::plan_speed_at(double s_at) const {
-  return between(max(s_at, s_resume_ + plan_.sample_cm)).v;
+  const int last = count(plan_.samples) - 1;
+  const double u = clamp(max(s_at, s_resume_ + plan_.sample_cm) / plan_.sample_cm, 0.0,
+                         static_cast<double>(last));
+  const int k = clamp(floor_to_int(u), 0, last - 1);
+  return lerp(plan_.samples[k].v, plan_.samples[k + 1].v, u - k);
 }
 
 bool Executor::is_lift_stalled_on_ground(int leg, const ExecMeasure &measure) const {
@@ -2640,21 +2660,21 @@ double Executor::lift_deadline(int leg, const ExecMeasure &measure) const {
   // robot under the plan's speed at every such lift. Only the walk it is sure to make (walk_ahead:
   // none aft for a leg not following its command).
   const bool walks = m_->is_centre(leg) && !centres_held_ && lift_walk_on();
-  const CentreWalk walk = walks ? centre_walk(leg, measure) : CentreWalk();
   // The leg height (chassis frame) the profile asks at each point ahead from its window on (short
   // of it the wheel may still be rising from the ground, as the plan has it), the chassis as the
   // plan has it there; no height where it asks none.
   constexpr double kStepCm = 1.0;
+  const WalkAhead walk = walks ? walk_ahead(leg, measure) : WalkAhead{*this};
   SmallVector<double, 128> need;
   for (double x = 0.0; x <= span + 1e-6 && count(need) < 128; x += kStepCm) {
-    const double along = x + (walks ? walk_ahead(walk, x) : 0.0);
+    const double along = x + (walks ? walk(x) : 0.0);
     if (w.past_edge_cm + along * cos < p.d_up) {
       need.push_back(-std::numeric_limits<double>::max());
       continue;
     }
     const double world =
         m_->clearance_z(leg, xy + plan_.heading * along) + swing_raise_ - kExecProfileToleranceCm;
-    need.push_back(world - (between(s_ + x).b + off) - frame);
+    need.push_back(world - (plan_height_at(s_ + x) + off) - frame);
   }
   // The leg's height in time: its command a trapezoid towards its target, the leg following with
   // the servo lag -- and a corner's no faster than its crank turns it there (crank_rise_cm_s, as
@@ -2737,21 +2757,63 @@ double Executor::predict_rise(int leg, const ExecMeasure &measure, double ahead,
   // is left of kUnloadSeconds (its motor at its torque as the robot's weight comes off it).
   const double unload = unload_left(leg);
   constexpr double kStepS = 0.01;
-  for (; sim.time + kStepS <= ahead / v; sim.time += kStepS) {
+  // (As clamp_to_reach has it, its fore/aft the same all the way.)
+  const Vec2d reach = m_->reach(leg, l.xz.x());
+  const double lowest = reach.x() + leg_margin_, highest = reach.y() - leg_margin_;
+  const double share = min(1.0, kStepS / tau);
+  const double until = ahead / v;
+  // Where the leg is sent in the chassis, that at the height the plan has it at (cm).
+  auto sent_to = [&](double plan_b) {
+    return w.target_z + w.target_rise_cm + (measure.origin_z - (plan_b + off));
+  };
+  auto reached = [&](double z) {
+    return reach.x() > reach.y() ? z
+           : lowest <= highest   ? clamp(z, lowest, highest)
+                                 : 0.5 * (reach.x() + reach.y());
+  };
+  // How long (s) from travel at on the leg is sent to where it is sent there: the plan keeps its
+  // height, or has the leg at an end of its reach whatever it does (by more than rounding).
+  auto sent_so_for = [&](double at, double target) {
+    const int last = count(plan_.samples) - 1;
+    int k = clamp(floor_to_int(at / plan_.sample_cm), 0, last);
+    if (turned_ || at < 0.0) {
+      return 0.0;
+    }
+    for (; k < last; ++k) {
+      const double b = plan_.samples[k].b, next = plan_.samples[k + 1].b;
+      const bool at_end = reach.x() <= reach.y() && lowest <= highest &&
+                          ((target == highest && sent_to(max(b, next)) > highest + 1e-6) ||
+                           (target == lowest && sent_to(min(b, next)) < lowest - 1e-6));
+      if (b != next && !at_end) {
+        break;
+      }
+    }
+    return k == last ? std::numeric_limits<double>::max()
+                     : max(0.0, (k * plan_.sample_cm - at) / v - 1e-6);
+  };
+  for (; sim.time + kStepS <= until; sim.time += kStepS) {
+    if (sim.time < sim.still_until) {
+      continue;
+    }
     // Headed for the height its target asks in the world, on the chassis as
     // the plan has it then, no higher than its leg reaches.
-    const double b = between(s_ + v * sim.time).b + off;
-    const double target =
-        clamp_to_reach(leg, l.xz.x(), w.target_z + w.target_rise_cm + (measure.origin_z - b));
+    const double at = s_ + v * sim.time;
+    const double target = reached(sent_to(plan_height_at(at)));
+    const double c = sim.c, cv = sim.cv, h = sim.h;
     track_trapezoid(sim.c, sim.cv, target, t.leg_speed, t.leg_acceleration, kStepS);
-    double step = sim.time < unload ? 0.0 : (sim.c - sim.h) * min(1.0, kStepS / tau);
+    double step = sim.time < unload ? 0.0 : (sim.c - sim.h) * share;
     if (crank_rate > 0.0) {
       const double most = crank_rise_cm_s(leg, sim.h, crank_rate) * kStepS;
       step = clamp(step, -most, most);
     }
     sim.h += step;
+    if (sim.c == c && sim.cv == cv && sim.h == h && sim.time >= unload) {
+      // It has come to where it is sent, and stays there for as long as it is sent there: at a crawl
+      // that is most of the time looked at.
+      sim.still_until = sim.time + sent_so_for(at, target);
+    }
   }
-  return between(s_ + ahead).b + off + sim.h + frame;
+  return plan_height_at(s_ + ahead) + off + sim.h + frame;
 }
 
 double Executor::unload_left(int leg) const {
@@ -3003,9 +3065,9 @@ double Executor::touch_distance(int leg, const ExecMeasure &measure) const {
   // make (walk_ahead).
   const bool walks = m_->is_centre(leg) && !centres_held_ && lift_walk_on();
   const double most = span + (walks ? kWalkedSearchCm : 0.0);
-  const CentreWalk walk = walks ? centre_walk(leg, measure) : CentreWalk();
+  const WalkAhead walk = walks ? walk_ahead(leg, measure) : WalkAhead{*this};
   for (double ahead = 0.0; ahead <= most + 1e-6; ahead += kTouchStepCm) {
-    const Vec2d at = xy + plan_.heading * (ahead + (walks ? walk_ahead(walk, ahead) : 0.0));
+    const Vec2d at = xy + plan_.heading * (ahead + (walks ? walk(ahead) : 0.0));
     if (ahead > span && m_->get_terrain().distance_past_edge(at) >= p.d_down) {
       break;
     }
@@ -3030,40 +3092,19 @@ double Executor::walked_distance(int leg, const ExecMeasure &measure, double one
   if (!m_->is_centre(leg) || centres_held_ || !brake_walk_on() || !has(measure.legs, leg)) {
     return one_to_one_cm;
   }
-  const CentreWalk walk = centre_walk(leg, measure);
   // The plan's fore/aft is a function of the travel, so the walk goes on as the robot brakes: the
   // travel at which the wheel, walking so from where it stands (walk_ahead: only the walk it is
   // sure to make), comes to its window (or to_cm past the edge) -- kTouchMarginCm kept for the
   // leg's lag.
   return walked_room_cm(wheels_[leg].past_edge_cm,
                         to_cm < std::numeric_limits<double>::max() ? to_cm : plan_.wheels[leg].d_up,
-                        max(0.1, m_->normal_share()), one_to_one_cm,
-                        [&](double a) { return walk_ahead(walk, a); });
+                        max(0.1, m_->normal_share()), one_to_one_cm, walk_ahead(leg, measure));
 }
 
-double walked_room_cm(double past_edge_cm, double window_cm, double cos, double one_to_one_cm,
-                      const std::function<double(double)> &walk) {
-  const double most = one_to_one_cm + kWalkedSearchCm;
-  // The room taken 1:1 is the least there is, where it does not walk forward into its window within
-  // that. (kTouchMarginCm less than a step past it was less: a robot braked to rest on that stood
-  // short of where the wheel lifts, and waited there for it to lift.)
-  const double least =
-      past_edge_cm + (one_to_one_cm + walk(one_to_one_cm)) * cos <= window_cm + 1e-6 ? one_to_one_cm
-                                                                                     : 0.0;
-  for (double a = 0.0; a <= most; a += kTouchStepCm) {
-    if (past_edge_cm + (a + walk(a)) * cos >= window_cm) {
-      return a > one_to_one_cm ? max(least, a - kTouchMarginCm) : a;
-    }
-  }
-  return most;
-}
-
-Executor::CentreWalk Executor::centre_walk(int leg, const ExecMeasure &measure) const {
+Executor::WalkAhead Executor::walk_ahead(int leg, const ExecMeasure &measure) const {
+  const int side = m_->side(leg);
   const ExecLeg &l = measure.legs[leg];
-  CentreWalk walk;
-  walk.side = m_->side(leg);
-  walk.x_now = l.xz.x();
-  walk.x_here = between(s_).x[walk.side];
+  const double x_here = plan_centre_x_at(side, s_);
   // A lift begun under leg_start_seconds ago: its 5-bar's servos still starting the walk it began
   // with it -- off a lag model that has no start in it, and behind a plan that walks it aft at once
   // -- but not stalled: the plan's walk from here on credited. (Not credited, the braking cap took
@@ -3071,12 +3112,8 @@ Executor::CentreWalk Executor::centre_walk(int leg, const ExecMeasure &measure) 
   // timed on that walk.)
   const ExecWheel &w = wheels_[leg];
   const bool starting = w.state == WheelState::LIFTING && elapsed_ - w.since < leg_start_seconds();
-  walk.tracking = starting || walk_tracking(walk.x_now, walk.x_here, l.lag_x_known, l.lag_x);
-  return walk;
-}
-
-double Executor::walk_ahead(const CentreWalk &walk, double ahead_cm) const {
-  return walk_ahead_cm(walk.x_now, walk.x_here, between(s_ + ahead_cm).x[walk.side], walk.tracking);
+  return {*this, side, l.xz.x(), x_here,
+          starting || walk_tracking(l.xz.x(), x_here, l.lag_x_known, l.lag_x)};
 }
 
 double Executor::braking_cap(const ExecMeasure &measure, int &out_leg) const {

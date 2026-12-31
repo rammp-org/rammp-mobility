@@ -534,8 +534,23 @@ inline double walk_ahead_cm(double x_now, double x_here, double x_there, bool tr
  * further forward then, comes to window_cm (cos the heading's share along the edge normal);
  * kTouchMarginCm less where that is past one_to_one_cm (the room taken 1:1).
  */
+template <typename Walk>
 double walked_room_cm(double past_edge_cm, double window_cm, double cos, double one_to_one_cm,
-                      const std::function<double(double)> &walk);
+                      const Walk &walk) {
+  const double most = one_to_one_cm + kWalkedSearchCm;
+  // The room taken 1:1 is the least there is, where it does not walk forward into its window within
+  // that. (kTouchMarginCm less than a step past it was less: a robot braked to rest on that stood
+  // short of where the wheel lifts, and waited there for it to lift.)
+  const double least =
+      past_edge_cm + (one_to_one_cm + walk(one_to_one_cm)) * cos <= window_cm + 1e-6 ? one_to_one_cm
+                                                                                     : 0.0;
+  for (double a = 0.0; a <= most; a += kTouchStepCm) {
+    if (past_edge_cm + (a + walk(a)) * cos >= window_cm) {
+      return a > one_to_one_cm ? max(least, a - kTouchMarginCm) : a;
+    }
+  }
+  return most;
+}
 
 /**
  * Whether a robot held at rest at travel s (cm) waits for a lift planned at lift_s that it comes no
@@ -1300,6 +1315,10 @@ private:
     double seat_x = 0.0;
   };
   PlanAt between(double s_at) const;
+  /** Of between, the chassis' height alone, and a centre wheel's fore/aft: for a search along the
+   *  plan. */
+  double plan_height_at(double s_at) const;
+  double plan_centre_x_at(int side, double s_at) const;
 
   /**
    * Where the robot is along the plan (s_), as this tick measures it -- steering out, with the plan
@@ -1534,18 +1553,8 @@ private:
    */
   double walked_distance(int leg, const ExecMeasure &measure, double one_to_one_cm,
                          double to_cm = std::numeric_limits<double>::max()) const;
-  /** Where a centre leg's walk is now (what of it is the same however far ahead is asked). */
-  struct CentreWalk {
-    int side = 0;
-    /** Its fore/aft measured, and the plan's for here (chassis frame, cm). */
-    double x_now = 0.0;
-    double x_here = 0.0;
-    /** It follows its command (walk_tracking), or is starting to. */
-    bool tracking = false;
-  };
-  CentreWalk centre_walk(int leg, const ExecMeasure &measure) const;
   /**
-   * That centre wheel's fore/aft (chassis frame, cm; + forward) ahead_cm more travel on, less where
+   * Centre wheel leg's fore/aft (chassis frame, cm; + forward) ahead_cm more travel on, less where
    * it is now -- at most what it can be, so the wheel is taken to reach any point ahead no later
    * than it can: the walk the plan has from its own point here on (a lag behind the plan's walk is
    * not walk to come; a wheel ahead of the plan's aft walk is taken to stay so), and forward at
@@ -1553,7 +1562,18 @@ private:
    * kTrackingErrorCm), or more than kLagFreeCm off the plan's, is taken not to walk aft at all
    * (stalled, it would not).
    */
-  double walk_ahead(const CentreWalk &walk, double ahead_cm) const;
+  struct WalkAhead {
+    const Executor &executor;
+    int side = 0;
+    double x_now = 0.0;
+    double x_here = 0.0;
+    bool tracking = false;
+    double operator()(double ahead_cm) const {
+      return walk_ahead_cm(x_now, x_here, executor.plan_centre_x_at(side, executor.s_ + ahead_cm),
+                           tracking);
+    }
+  };
+  WalkAhead walk_ahead(int leg, const ExecMeasure &measure) const;
   /**
    * The highest the chassis origin may be commanded (world, cm) for support leg leg to still reach
    * its wheel's ground with its preload, leg_margin_ kept, in the attitude ahead; the largest
@@ -1609,6 +1629,8 @@ private:
     double c = 0.0;
     double cv = 0.0;
     double h = 0.0;
+    /** The time up to which it stays as it is. */
+    double still_until = 0.0;
   };
   double predict_rise(int leg, const ExecMeasure &measure, double ahead, Rise &sim) const;
   /**
