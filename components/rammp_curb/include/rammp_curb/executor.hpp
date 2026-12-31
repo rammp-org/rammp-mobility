@@ -1306,6 +1306,12 @@ public:
    * been carried on): a re-plan is no longer possible.
    */
   bool has_crossing_begun() const;
+  /**
+   * Whether it can still stop with nothing of the robot over the edge: no wheel has begun to cross
+   * but those the drive stance holds up already, which are on their way over by name
+   * (has_crossing_begun) from the level-in on, well short of the edge.
+   */
+  bool can_stop_short() const;
 
 private:
   /** tick, in the frame of the way it goes (is_going_back). */

@@ -556,6 +556,20 @@ bool Executor::has_crossing_begun() const {
   return false;
 }
 
+bool Executor::can_stop_short() const {
+  for (int i = 0; i < count(wheels_); ++i) {
+    const ExecWheel &w = wheels_[i];
+    const bool carried = w.state == WheelState::CLEAR && i < count(plan_.wheels) &&
+                         plan_.wheels[i].held_from_start && w.past_edge_cm < 0.0;
+    if (w.plane == 1 || w.state == WheelState::LIFTING ||
+        (w.state == WheelState::CLEAR && !carried) ||
+        (w.state == WheelState::PLANTING && !w.lower)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void Executor::take_log(std::vector<std::string> &out) {
   append(out, pending_);
   pending_.clear();
