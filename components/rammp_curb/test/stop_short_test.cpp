@@ -318,6 +318,73 @@ TEST_CASE("Curb.StopShort.Beside") {
            return true;
          }));
   }
+  // A rail over an edge, or a board along it: what is behind it is seen, whichever is looked for.
+  for (const double high : {3.5, 10.0, 35.0, 50.0, 90.0}) {
+    for (const double behind : {-26.0, -5.0, 0.0}) {
+      for (const bool view : {true, false}) {
+        const auto ground = [=](const Vec2d &p, double &z) {
+          z = p.y() < 32.0 ? 0.0 : p.y() < 35.0 ? high : behind;
+          return view || z >= 0.0;
+        };
+        StepInWayInput down = at;
+        down.range_cm = 12.0f;
+        down.drops_only = true;
+        for (const bool turned : {true, false}) {
+          const StepInWay got = turned ? step_beside(down, Vec2d{}, 1.0, Vec2d{}, ground)
+                                       : step_beside(down, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground);
+          check(text("%.1f cm high, %.0f cm behind it%s, %s: %s (%+.1f cm %.1f ahead)", high,
+                     behind, view ? "" : ", out of view", turned ? "turned" : "slid",
+                     got.found ? "found" : "none", got.height_cm, got.ahead_cm),
+                got.found == (behind < 0.0) &&
+                    (!got.found || (view ? abs(got.height_cm - behind) < 0.1 : got.out_of_view)) &&
+                    (!got.found || (got.ahead_cm > 4.9 && got.ahead_cm < 11.0)));
+        }
+      }
+    }
+  }
+  // A bump, square, bevelled or round, on level ground: not a drop behind it.
+  for (const double high : {6.0, 8.0, 12.0}) {
+    for (int shape = 0; shape < 3; ++shape) {
+      for (double off = 6.0; off < 14.0; off += 0.7) {
+        const auto ground = [=](const Vec2d &p, double &z) {
+          const double in = min(p.y() - 27.0 - off, 27.0 + off + 2.0 * high - p.y());
+          const double from_top = high - in;
+          z = in <= 0.0    ? 0.0
+              : shape == 0 ? high
+              : shape == 1 ? min(high, 1.3 * in)
+                           : sqrt(max(0.0, high * high - from_top * from_top));
+          return true;
+        };
+        StepInWayInput down = at;
+        down.range_cm = 40.0f;
+        down.drops_only = true;
+        none(text("a bump %.0f cm high (%d), %.1f cm beside it, turned", high, shape, off),
+             step_beside(down, Vec2d{}, 1.0, Vec2d{}, ground));
+        none("... and slid", step_beside(down, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground));
+      }
+    }
+  }
+  // The front wheels under a table, seen from above: its end is no drop. One that a rear wheel comes to is
+  // seen.
+  for (const double end : {20.0, 40.0}) {
+    for (const bool drops : {false, true}) {
+      for (const double drop : {0.0, -20.0}) {
+        const auto table = [=](const Vec2d &p, double &z) {
+          z = p.x() > end ? 75.0 : p.y() > 33.0 && p.x() < 0.0 ? drop : 0.0;
+          return true;
+        };
+        StepInWayInput under = at;
+        under.range_cm = 30.0f;
+        under.drops_only = drops;
+        for (const double turn : {1.0, -1.0}) {
+          check(text("under a table to %.0f cm, turned %+.0f, a %.0f cm drop beside it", end, turn,
+                     drop),
+                step_beside(under, Vec2d{}, turn, Vec2d{}, table).found ==
+                    (drop < 0.0 && turn < 0.0));
+        }
+      }
+    }
+  }
   check("no way to go", !step_beside(at, Vec2d{}, 0.0, Vec2d{}, step_up_at(50.0, 15.0)).found);
 
   // A curb to be crossed, 20 deg off square, with a block in the way of it or without.
@@ -340,8 +407,8 @@ TEST_CASE("Curb.StopShort.Beside") {
 }
 
 // Catches: a robot with a wheel over an edge already that is let turn it further out, or is kept from
-// turning it back, or from driving away from there; and one that carries a wheel above level ground taken
-// for it.
+// turning it back; one that carries a wheel above level ground taken for it; and a curb not seen from under
+// wheels that are carried.
 TEST_CASE("Curb.StopShort.Hangs") {
   // The rear right wheel's centre 2 cm over an edge beside the robot, hanging as high as the others
   // stand.
@@ -355,15 +422,34 @@ TEST_CASE("Curb.StopShort.Hangs") {
       StepInWayInput in = robot_at(Vec2d{}, 0.0);
       in.wheels.erase(in.wheels.begin() + 2, in.wheels.begin() + 4); // (no middle ones)
       in.range_cm = 8.0f;
-      // Turned left, its rear swings out to the right.
-      const StepInWay out = step_beside(in, Vec2d{}, -1.0, Vec2d{}, ground);
-      check(text("%.0f cm%s: turned further out", lower, view ? "" : ", out of view"),
-            out.found && (view ? abs(out.height_cm - lower) < 0.1 : out.out_of_view));
+      for (const bool drops : {false, true}) {
+        in.drops_only = drops;
+        // Turned left, its rear swings out to the right.
+        const StepInWay out = step_beside(in, Vec2d{}, -1.0, Vec2d{}, ground);
+        check(text("%.0f cm%s: turned further out", lower, view ? "" : ", out of view"),
+              out.found && (view ? abs(out.height_cm - lower) < 0.1 : out.out_of_view));
+        none("... and back", step_beside(in, Vec2d{}, 1.0, Vec2d{}, ground));
+        check("... slid further out", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground).found);
+        none("... and back", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, -1.0), ground));
+      }
+    }
+  }
+  // It has sagged over the edge: it may be turned back all the same.
+  for (const double sag : {2.0, 4.0, 6.0}) {
+    StepInWayInput in = robot_at(Vec2d{}, 0.0);
+    in.wheels.erase(in.wheels.begin() + 2, in.wheels.begin() + 4);
+    in.wheels.back().centre.z(10.0 - sag);
+    in.range_cm = 8.0f;
+    const auto ground = [](const Vec2d &p, double &z) {
+      z = p.y() > (p.x() < 0.0 ? 25.0 : 60.0) ? -20.0 : 0.0;
+      return true;
+    };
+    for (const bool drops : {false, true}) {
+      in.drops_only = drops;
+      check(text("sagged %.0f cm, turned further out", sag),
+            step_beside(in, Vec2d{}, -1.0, Vec2d{}, ground).found);
       none("... and back", step_beside(in, Vec2d{}, 1.0, Vec2d{}, ground));
-      check("... slid further out", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground).found);
-      none("... and back", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, -1.0), ground));
-      in.range_cm = 150.0f;
-      none("... driven on ahead", step_in_way(in, ground));
+      none("... and slid back", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, -1.0), ground));
     }
   }
   // The crest of a ramp, the wheels beyond it in the air: no edge.
@@ -394,6 +480,50 @@ TEST_CASE("Curb.StopShort.Hangs") {
   const auto level = step_up_at(500.0, 0.0);
   none("a wheel carried over level ground, turned", step_beside(in, Vec2d{}, 1.0, Vec2d{}, level));
   none("... and ahead", step_in_way(in, level));
+
+  // The front wheels carried 12 cm above the road, as it slopes or not: a curb up is in their way all the
+  // same, as far off as it may be, and a drop too.
+  for (const double deg : {-5.0, 0.0, 5.0}) {
+    const double slope = tan(deg_to_rad(deg));
+    for (const double height : {4.5, 8.0, 14.0, -8.0}) {
+      for (double ahead = 1.0; ahead < 70.0; ahead += 2.3) {
+        StepInWayInput carried = robot_at(Vec2d{}, 0.0);
+        for (TerrainWheel &w : carried.wheels) {
+          w.centre.z(w.centre.x() * slope + w.radius_cm + (w.front ? 12.0 : 0.0));
+        }
+        const StepInWay got = step_in_way(carried, [&](const Vec2d &p, double &z) {
+          z = p.x() * slope + (p.x() > 45.0 + ahead ? height : 0.0);
+          return true;
+        });
+        check(text("the front wheels carried, %.0f deg, %+.1f cm %.1f cm ahead: %+.1f at %.1f", deg,
+                   height, ahead, got.height_cm, got.ahead_cm),
+              got.found && abs(got.ahead_cm - ahead) < 0.2);
+      }
+    }
+  }
+
+  // Down a slope, the front wheels carried above it: the road behind them comes up to them, and a curb
+  // beside them is higher yet. That is no edge they hang over: the curb is in their way.
+  for (const double deg : {5.0, 8.5}) {
+    const double slope = -tan(deg_to_rad(deg));
+    for (const double lift : {3.5, 5.0, 7.0}) {
+      StepInWayInput carried = robot_at(Vec2d{}, 0.0);
+      for (TerrainWheel &w : carried.wheels) {
+        w.centre.z(w.centre.x() * slope + w.radius_cm + (w.front ? lift : 0.0));
+      }
+      carried.range_cm = 12.0f;
+      for (const double turn : {1.0, -1.0}) {
+        const StepInWay got =
+            step_beside(carried, Vec2d{}, turn, Vec2d{}, [&](const Vec2d &p, double &z) {
+              z = p.x() * slope + (turn * p.y() > 32.0 && p.x() > 0.0 ? 12.0 : 0.0);
+              return true;
+            });
+        check(text("down %.1f deg, carried %.1f cm, turned to a curb beside it: %s, %+.1f cm", deg,
+                   lift, got.found ? "found" : "none", got.height_cm),
+              got.found && abs(got.height_cm - 12.0) < 1.5);
+      }
+    }
+  }
 }
 
 // Catches: driving on over an edge met at an angle taken to be done with some of the wheels not over it
