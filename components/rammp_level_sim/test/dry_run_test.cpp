@@ -5059,6 +5059,204 @@ TEST_CASE("Level.DryRun.ReleaseEndsOnTheStanceOfSaggingJoints") {
   }
 }
 
+// Catches: a carried wheel that has come down on the ground, its leg with travel left, never drawn
+// up: the drive then kept at its floor for as long as the slope lasts.
+TEST_CASE("Level.DryRun.CarriedWheelsAreDrawnUp") {
+  const Kit kit = drive_pairs();
+  for (const double cross : {5.0, 7.0}) {
+    for (const double speed : {40.0, 58.0}) {
+      Options options = make_options(kit, 0);
+      options.speed_cm_s = speed;
+      options.max_seconds = 20.0;
+      options.leg_loads = true;
+      options.keep_trace = true;
+      const Result result = sim::run(kit.robot, sim::warp(cross, 200.0, 150.0), options);
+      double scale = 0.0, floating = 0.0;
+      int seen = 0;
+      for (const Sample &sample : result.trace) {
+        if (sample.seconds > 15.0) {
+          scale += sample.out.speed_scale;
+          floating += sample.floating > 1 ? 1.0 : 0.0;
+          ++seen;
+        }
+      }
+      const std::string what = text("across %.0f deg at %.0f cm/s", cross, speed);
+      check(text("%s: at %.2f of its speed in the end", what, scale / max(1, seen)),
+            scale >= 0.75 * seen);
+      check(text("%s: on its own wheels (%.0f %% of the time not)", what,
+                 100.0 * floating / max(1, seen)),
+            floating <= 0.05 * seen);
+    }
+  }
+}
+
+// Catches: an attitude lost on the way up a crest, the correction for that slope held on the way
+// down the other side, at full speed: twice as far off level as with levelling switched off.
+TEST_CASE("Level.DryRun.LosesItsAttitudeOverACrest") {
+  const double top = 400.0 * tan(deg_to_rad(8.0));
+  const std::vector<Vec2d> crest = {Vec2d(100.0, 0.0), Vec2d(500.0, top), Vec2d(900.0, 0.0)};
+  const Kit kit = six_wheel();
+  const auto peak_down = [&](bool on, bool lost) {
+    Options options = make_options(kit, 0);
+    options.speed_cm_s = 100.0;
+    options.distance_cm = 800.0;
+    options.max_seconds = 20.0;
+    options.keep_trace = true;
+    options.enabled_at_start = on;
+    if (lost) {
+      options.events.push_back(make_event(3.5, Event::ATTITUDE_LOSS, 20.0));
+    }
+    const Result result = sim::run(kit.robot, sim::profile(crest), options);
+    double peak = 0.0;
+    bool said = false;
+    for (const Sample &sample : result.trace) {
+      if (sample.travel_cm > 560.0 && sample.travel_cm < 700.0) {
+        peak = max(peak, inclination(cast<double>(sample.true_attitude_deg)));
+      }
+      said = said || sample.out.status == Status::ATTITUDE_LOST;
+    }
+    check(text("on %d, lost %d: said so %d", on, lost, said), said == (on && lost));
+    return peak;
+  };
+  const double off = peak_down(false, false), lost = peak_down(true, true);
+  check(text("on the way down %.1f deg off level at most, %.1f switched off", lost, off),
+        lost <= off + 0.5);
+}
+
+// Catches: a carried wheel drawn up at the foot of a ramp, faster than its leg goes, taken out of
+// the standing legs' rate: they stood nearly still, and the base went as far off as the ramp.
+TEST_CASE("Level.DryRun.DrawnUpAtTheFootOfARamp") {
+  const Kit kit = drive_pairs();
+  for (const double hz : {16.0, 60.0, 240.0}) {
+    const auto peak_at = [&](double up_deg) {
+      Options options = make_options(kit, 0);
+      options.frame_seconds = 1.0 / hz;
+      options.speed_cm_s = 40.0;
+      options.max_seconds = 16.0;
+      options.leg_loads = true;
+      options.keep_trace = true;
+      const double foot = -200.0 * tan(deg_to_rad(5.0));
+      const std::vector<Vec2d> ramp = {Vec2d(100.0, 0.0), Vec2d(300.0, foot),
+                                       Vec2d(1100.0, foot + 800.0 * tan(deg_to_rad(up_deg)))};
+      const Result result = sim::run(kit.robot, sim::profile(ramp), options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 2.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      return peak;
+    };
+    const double peak = peak_at(8.0);
+    check(text("5 deg down, then 8 up, %.0f Hz: %.1f deg off level at most", hz, peak), peak < 4.0);
+  }
+}
+
+// Catches: a leg the robot stands on from the start, higher than the others, taken for a carried
+// one that bears, and drawn up from under it.
+TEST_CASE("Level.DryRun.StandsOnWhatBearsFromTheStart") {
+  for (const double step : {5.0, -8.0}) {
+    for (const double edge : {22.0, -22.0}) {
+      Kit kit = six_wheel();
+      for (int leg = 0; leg < count(kit.robot.legs); ++leg) {
+        const bool past = kit.robot.legs[leg].xy.x() > edge;
+        kit.robot.legs[leg].stance_z += 0.5 * (past ? step : -step);
+      }
+      Options options = make_options(kit, 0);
+      options.speed_cm_s = 0.0;
+      options.max_seconds = 8.0;
+      options.leg_loads = true;
+      options.enabled_at_start = false;
+      options.events.push_back(make_event(1.0, Event::ENABLE));
+      options.keep_trace = true;
+      const Result result = sim::run(
+          kit.robot, [&](double x, double) { return step * clamp((x - edge) / 3.0, 0.0, 1.0); },
+          options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 1.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      check(text("astride %+.0f cm at %+.0f: switched on, %.2f deg off level at most", step, edge,
+                 peak),
+            peak < 0.3);
+    }
+  }
+}
+
+// Catches: those wheels taken for carried ones as the robot drives off, its load not believed while
+// it rocks: drawn up from under it, over 1 deg of tilt for the rest of the run and the drive at its
+// slowest.
+TEST_CASE("Level.DryRun.StandsOnThemAsItDrivesOff") {
+  for (const double cross : {3.0, -7.0}) {
+    for (const double grade : {0.0, 5.0}) {
+      Options options;
+      options.frame_seconds = 1.0 / 60.0;
+      options.speed_cm_s = 0.0;
+      options.max_seconds = 22.0;
+      options.leg_loads = true;
+      options.sag_cm = 0.2;
+      options.keep_trace = true;
+      DryEvent back = make_event(5.0, Event::FOLD_ADOPT, 0.5);
+      back.cold = true;
+      options.events.push_back(back);
+      DryEvent off = make_event(8.0, Event::SET_SPEED);
+      off.value = 60.0;
+      options.events.push_back(off);
+      options.pitch_per_accel_deg = 0.0026;
+      const Result result =
+          sim::run(sim::make_six_wheel_robot(), sim::plane(grade, cross), options);
+      double peak = 0.0;
+      for (const Sample &sample : result.trace) {
+        peak = max(peak, sample.seconds > 8.0 ? inclination(cast<double>(sample.true_attitude_deg))
+                                              : 0.0);
+      }
+      check(text("grade %+.0f, cross fall %+.0f: driven off from a cold hand-back, %.2f deg off "
+                 "level at most",
+                 grade, cross, peak),
+            peak < 1.0);
+    }
+  }
+}
+
+// Catches: a carried pair kept clear on a cross fall by its own half track alone: the pair that
+// stands is on one wheel too, and what that takes for pitch lowers the carried one as much again.
+TEST_CASE("Level.DryRun.CarriedPairOnACrossFall") {
+  for (const double cross : {-5.0, 7.0}) {
+    for (const double grade : {-6.0, 0.0, 6.0}) {
+      sim::Robot robot = sim::make_two_drive_pairs_robot();
+      robot.stance_rests = true;
+      Options options;
+      options.frame_seconds = 1.0 / 30.0;
+      options.speed_cm_s = 50.0;
+      options.max_seconds = 20.0;
+      const Result result = sim::run(robot, sim::plane(grade, cross), options);
+      check(text("grade %+.0f, cross fall %+.0f: the carried pair touched for %.1f s at a time",
+                 grade, cross, result.longest_carried_touch_seconds),
+            result.longest_carried_touch_seconds < 1.0);
+    }
+  }
+}
+
+// Catches: an attitude that comes back while the correction is given up for want of it, the ground
+// steered for the one from before: read as a divergence, and the base given up for good.
+TEST_CASE("Level.DryRun.AttitudeBackOnItsWayOut") {
+  const double top = 400.0 * tan(deg_to_rad(8.0));
+  const std::vector<Vec2d> crest = {Vec2d(100.0, 0.0), Vec2d(500.0, top), Vec2d(900.0, 0.0),
+                                    Vec2d(1500.0, 0.0)};
+  const Kit kit = six_wheel();
+  for (const double lost_at : {6.0, 7.0, 8.0}) {
+    for (const double lost_for : {2.5, 3.0, 3.5, 4.0}) {
+      Options options = make_options(kit, 0);
+      options.speed_cm_s = 60.0;
+      options.max_seconds = 25.0;
+      options.events.push_back(make_event(lost_at, Event::ATTITUDE_LOSS, lost_for));
+      const Result result = sim::run(kit.robot, sim::profile(crest), options);
+      check_not(text("lost at %.0f s for %.1f: no divergence", lost_at, lost_for),
+                result.ever_faulted);
+    }
+  }
+}
+
 // Catches: a jogged linkage read as ground by the law. The centre legs' height jogged up and down
 // under a robot levelled on a 6 deg grade, standing on its centre and rear legs: with who stands
 // judged from the ground the stance rests on (as a plant gives it by the robot's centre of mass)

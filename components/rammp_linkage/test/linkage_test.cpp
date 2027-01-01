@@ -162,6 +162,24 @@ TEST_CASE("Kinematics.FourBar.HeightRoundTrips") {
   }
 }
 
+TEST_CASE("Kinematics.FourBar.TheEndsAreReached") {
+  // The ends of the range the leg says it has, as floats: reached, whichever way they round.
+  linkage::FourBarSpec spec = make_parallelogram_leg();
+  for (int i = 0; i < 40; ++i) {
+    spec.crank_range = spec.crank_range + Vec2d(0.003, -0.002);
+    const Vec2d range = rammp::linkage::get_height_range(spec);
+    for (const double end : {range.x(), range.y()}) {
+      bool reachable = false, valid = false;
+      float wheel_x = 0.0f;
+      const float crank =
+          rammp::linkage::solve_crank_for_height(spec, static_cast<float>(end), reachable, wheel_x);
+      const Vec2d wheel = rammp::linkage::compute_wheel_center(spec, crank, valid);
+      check(text("%.5f reached (%.5f)", end, wheel.y()),
+            reachable && valid && abs(wheel.y() - end) < 1e-3 && abs(wheel.x() - wheel_x) < 1e-3);
+    }
+  }
+}
+
 TEST_CASE("Kinematics.FourBar.NoHeightIsNotReached") {
   // Catches: a height that is no number found reachable, at an end of the crank's range.
   bool reachable = true;

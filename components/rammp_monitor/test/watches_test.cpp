@@ -61,6 +61,19 @@ TEST_CASE("Monitor.Persist") {
   check_equal("a break: from 0 again", p.seconds, 0.0);
   check_not("after the break, not yet", p.tick(true, 0.2, 0.25));
   check("held long enough again", p.tick(true, 0.06, 0.25));
+  // However slow the ticks: of a fault, once is none, twice is. What is not one comes with the tick
+  // it has been so for long enough.
+  for (const double dt : {1.0 / 240.0, 1.0 / 60.0, 1.0 / 20.0, 1.0 / 16.0, 0.3}) {
+    p.reset();
+    check_equal(text("one reading at %.3f s a tick", dt), p.tick(true, dt, kTerrainMismatchSeconds),
+                dt >= kTerrainMismatchSeconds);
+    p.reset();
+    check_not(text("one off at %.3f s a tick", dt),
+              p.tick_fault(true, dt, kTerrainMismatchSeconds));
+    if (dt > 0.04) {
+      check(text("two at %.3f s", dt), p.tick_fault(true, dt, kTerrainMismatchSeconds));
+    }
+  }
 }
 
 TEST_CASE("Monitor.AttitudeError") {
