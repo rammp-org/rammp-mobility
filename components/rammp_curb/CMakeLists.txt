@@ -23,6 +23,7 @@ add_library(rammp_curb
   src/speed_law.cpp
   src/steady_planner.cpp
   src/stick.cpp
+  src/stop_short.cpp
   src/terrain_fit.cpp)
 add_library(rammp::curb ALIAS rammp_curb)
 target_include_directories(rammp_curb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -781,6 +781,36 @@ TEST_CASE("Curb.Terrain.Refuse.SomethingPastWhereAnotherLaneSees") {
                  past, seen, why),
             fit(g, in, t, why));
   check(text("... for that: %s", why), why.find("something stands") != std::string::npos);
+
+  // Looked at again on the way, only measured: it ends the far side there, and what was seen of it
+  // before, deeper and with nobody there yet, does not take that back.
+  in.far_depth_need = FarDepthNeed{};
+  in.check_wheels = false;
+  check(text("measured (%s)", why), fit(g, in, t, why));
+  check(text("... as far as it: %.1f cm, %s", t.far_depth_cm,
+             t.far_depth_observed ? "its end" : "in view"),
+        t.far_depth_observed && abs(t.far_depth_cm - past) < 4.0);
+  Terrain before = t;
+  before.far_depth_cm = static_cast<float>(seen + 40.0);
+  before.far_depth_observed = false;
+  const Terrain both = rammp::curb::blend_terrain(before, t, 0.5, in.heading);
+  check(text("... and no deeper for an earlier look: %.1f cm", both.far_depth_cm),
+        both.far_depth_observed && both.far_depth_cm == t.far_depth_cm);
+
+  // So does a second edge there, and one that is nearer than the pole before the pole.
+  for (const bool pole : {false, true}) {
+    TestGround e = angled(25.0);
+    e.far_depth = seen + 3.0;
+    if (pole) {
+      e.bumps = g.bumps;
+      e.beyond_z = e.far_z - 3.0;
+    }
+    check(text("a second edge, %s (%s)", pole ? "a pole past it" : "nothing past it", why),
+          fit(e, in, t, why));
+    check(text("... as far as that: %.1f cm of %.1f, %s", t.far_depth_cm, e.far_depth,
+               t.far_depth_observed ? "its end" : "in view"),
+          t.far_depth_observed && abs(t.far_depth_cm - e.far_depth) < 3.0);
+  }
 }
 
 TEST_CASE("Curb.Terrain.Fit.LastSamplesMissing") {

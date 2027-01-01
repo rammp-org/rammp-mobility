@@ -41,7 +41,7 @@ flowchart LR
 | `rammp_terrain` | the ground ahead as two planes and the edge between them. Header-only. | `rammp_math` |
 | `rammp_stability` | how far a robot on wheels is from tipping, as it would stand and as it is measured: its centre of mass with its legs and its seat where they are, where each wheel touches a slope, and what braking and speeding up take off it. | `rammp_math`, `rammp_support` |
 | `rammp_monitor` | what stops a robot on its way over a curb, whatever drives it: the ground against the terrain it was told of, its attitude, its margin, its legs, a wheel's rim, readings that are lost, a chassis that runs away. | `rammp_terrain`, `rammp_math`, `rammp_support` |
-| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, by whichever planner is asked, and the executor that carries it out against what is measured; with them the robot's model, a seat that is moved to keep it standing, and what the rider's stick asks for. | `rammp_stability`, `rammp_monitor`, `rammp_terrain`, `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
+| `rammp_curb` | crossing a curb with six wheels on legs: the step fitted in heights traced ahead, a plan of which wheel is up where and how fast the robot can roll, by whichever planner is asked, and the executor that carries it out against what is measured; with them the robot's model, a seat that is moved to keep it standing, and what the rider's stick asks for, and a stop short of a step it does not cross. | `rammp_stability`, `rammp_monitor`, `rammp_terrain`, `rammp_linkage`, `rammp_motion`, `rammp_math`, `rammp_support` |
 | `rammp_curb_sim` | a plan followed step by step on its own, for tests: is every wheel clear, does the robot stand. | `rammp_curb` |
 | `rammp_support` | what the others are written with: settings that are changed by name while the program runs, work done side by side by whatever the program has for it, a vector that starts without allocating, text, scopes. | |
 
@@ -264,6 +264,24 @@ edge does not lift clear of it from where it stands, it says so and the robot st
 when it is asked to. With the stick, it is sent back by holding the stick back once it stands
 (`StickSpec::back_out`), and goes only while it is held. Nothing in here looks at what is behind the
 robot.
+
+**Stop short of a curb that is not crossed.** Where no crossing takes the robot over what is ahead
+(too high, too far off square, nothing to land on), whoever drives it can still be kept from driving
+into it or off it. [`stop_short.hpp`](components/rammp_curb/include/rammp_curb/stop_short.hpp) has
+the parts:
+
+- `curb::step_in_way()` looks along both edges and the middle of every tyre for a step, whatever
+  `fit_terrain()` makes of it. Ramps, rough ground, joints and low sills are none, and what rises
+  higher than a curb (a wall, a table) is left to who drives. `curb::step_beside()` does the same for
+  a robot that turns on the spot or slides sideways: short of a step at an angle, turning can take a
+  wheel over it.
+- `curb::stop_room()` is how far ahead of it the robot has to begin to brake.
+- `curb::way_over()` is how far it then has to go until all of it is over that step, on the far side of
+  an edge met at an angle too.
+- `curb::StopShort` keeps the stop. The rider can turn and back away; or let go, and hold the stick
+  forward for a second with the robot standing where it was, and it drives on. The push that brought
+  it there does not count, nor does a stick that drops out for less than 0.3 s, nor the first push
+  after the robot has been turned or moved: that asks for the curb to be crossed from there.
 
 ## Watching a crossing
 
