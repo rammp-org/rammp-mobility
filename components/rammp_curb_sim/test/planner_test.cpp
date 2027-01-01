@@ -7656,6 +7656,20 @@ TEST_CASE("Curb.DryRun.SettlesShortOfTheFarEnd") {
       check(text("... kept short of it (%.1f of %.1f cm)", kept, in.terrain.far_depth_cm),
             kept <= in.terrain.far_depth_cm - 5.0);
     }
+    // And turning with the rider's stick on its way there: no corner swings out over it meanwhile.
+    in.terrain.far_depth_cm = static_cast<float>(open - 60.0);
+    rammp::curb::ExecDryRunOptions turning;
+    double furthest = 0.0;
+    turning.stick_turn = [&furthest](double, const Executor &e) {
+      for (const rammp::curb::ExecWheel &w : e.get_wheels()) {
+        furthest = max(furthest, static_cast<double>(w.past_edge_cm));
+      }
+      return 0.4;
+    };
+    run("its end in view, turning", turning);
+    check(text("... kept short of it all the way (a hub at %.1f of %.1f cm)", furthest,
+               in.terrain.far_depth_cm),
+          furthest <= in.terrain.far_depth_cm - 11.5);
     in.terrain.far_depth_observed = false;
     rammp::curb::ExecDryRunOptions sagged;
     sagged.mismeasure = [](rammp::curb::ExecMeasure &m, const rammp::curb::Executor &, double) {
