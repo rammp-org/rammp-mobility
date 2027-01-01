@@ -5,7 +5,6 @@
 // walls, which are none. The room it takes to stop against a robot braked tick by tick. And the
 // stop itself on made-up sticks: what ends it, and what does not.
 
-#include <cmath>
 #include <functional>
 #include <limits>
 #include <string>
@@ -304,8 +303,8 @@ TEST_CASE("Curb.StopShort.DriveOn") {
   r.stop.stop();
   r.hold(0.0, 0.3);
   check("driven on", r.stop.drive_on());
-  state_is("no number for 2 s", r.hold(std::nan(""), 2.0), StopShortState::OVERRIDDEN);
-  state_is("... for 3.2 s", r.hold(std::nan(""), 1.2), StopShortState::CLEAR);
+  state_is("no number for 2 s", r.hold(nan_reading<double>(), 2.0), StopShortState::OVERRIDDEN);
+  state_is("... for 3.2 s", r.hold(nan_reading<double>(), 1.2), StopShortState::CLEAR);
 
   // By a button, at once.
   r.stop.stop();
