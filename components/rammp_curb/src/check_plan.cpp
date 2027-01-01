@@ -811,7 +811,7 @@ void Check::timing(const PlanModel &m) {
     const WheelPlan &w = plan_.wheels[i];
     // (Up already from where it is looked at, its landing is still to come.)
     const bool lifts = w.s_lift_start >= from_s_, lands = w.s_land >= from_s_;
-    if (!lifts && !lands) {
+    if (!lifts && !lands && w.s_down < from_s_) {
       continue;
     }
     const WheelMove g = wheel_move(in_, m, i, w.d_up, w.d_down, paths);
@@ -878,10 +878,16 @@ void Check::timing(const PlanModel &m) {
                    name(i), w.s_lift_start, ahead, w.t_lift));
       }
     }
+    const double needs = landing_seconds(g, landing, m.preload(i), t_, ds_);
     if (!lands) {
+      // (Out of its window by then, and not down yet: what it is given for that, which is how long the
+      // executor takes.)
+      if (w.t_plant < needs - kTimesSlackSeconds || w.t_load > kMostLoadSeconds) {
+        wrong(text("the '%s' wheel's landing is given %.2f s and its load %.2f, and it takes %.2f",
+                   name(i), w.t_plant, w.t_load, needs));
+      }
       continue;
     }
-    const double needs = landing_seconds(g, landing, m.preload(i), t_, ds_);
     const double has = seconds(w.s_land, w.s_down);
     if (has < needs - kLandingSlackSeconds) {
       wrong(text("the '%s' wheel is down %.2f s after its window, and takes %.2f", name(i), has,
