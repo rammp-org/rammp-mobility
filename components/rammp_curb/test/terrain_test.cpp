@@ -796,6 +796,21 @@ TEST_CASE("Curb.Terrain.Refuse.SomethingPastWhereAnotherLaneSees") {
   const Terrain both = rammp::curb::blend_terrain(before, t, 0.5, in.heading);
   check(text("... and no deeper for an earlier look: %.1f cm", both.far_depth_cm),
         both.far_depth_observed && both.far_depth_cm == t.far_depth_cm);
+
+  // So does a second edge there, and one that is nearer than the pole before the pole.
+  for (const bool pole : {false, true}) {
+    TestGround e = angled(25.0);
+    e.far_depth = seen + 3.0;
+    if (pole) {
+      e.bumps = g.bumps;
+      e.beyond_z = e.far_z - 3.0;
+    }
+    check(text("a second edge, %s (%s)", pole ? "a pole past it" : "nothing past it", why),
+          fit(e, in, t, why));
+    check(text("... as far as that: %.1f cm of %.1f, %s", t.far_depth_cm, e.far_depth,
+               t.far_depth_observed ? "its end" : "in view"),
+          t.far_depth_observed && abs(t.far_depth_cm - e.far_depth) < 3.0);
+  }
 }
 
 TEST_CASE("Curb.Terrain.Fit.LastSamplesMissing") {

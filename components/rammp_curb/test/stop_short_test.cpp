@@ -5,6 +5,7 @@
 // walls, which are none. The room it takes to stop against a robot braked tick by tick. And the
 // stop itself on made-up sticks: what ends it, and what does not.
 
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <string>
@@ -80,6 +81,38 @@ TEST_CASE("Curb.StopShort.InTheWay") {
   none("behind the front wheels", step_in_way(in, step_up_at(40.0, 15.0)));
   none("a doorsill of 2.5 cm", step_in_way(in, step_up_at(90.0, 2.5)));
   none("a wall", step_in_way(in, step_up_at(90.0, 200.0)));
+  // A curb close before a wall is one: what rises from its top is another step. Its face may take a
+  // few centimetres, and its top edge be round.
+  for (const double top : {4.0, 6.0, 10.0}) {
+    ahead_is(text("a curb %.0f cm wide before a wall", top),
+             step_in_way(in,
+                         [top](const Vec2d &p, double &z) {
+                           z = p.x() < 90.0 ? 0.0 : p.x() < 90.0 + top ? 15.0 : 200.0;
+                           return true;
+                         }),
+             45.0, 15.0);
+  }
+  for (const double over : {1.0, 3.0, 5.0}) {
+    const auto ledge = [over](double height) {
+      return [over, height](const Vec2d &p, double &z) {
+        z = height * clamp((p.x() - 90.0) / over, 0.0, 1.0);
+        return true;
+      };
+    };
+    none(text("a ledge of 50 cm, its face %.0f cm", over), step_in_way(in, ledge(50.0)));
+    ahead_is(text("one of 30 cm, its face %.0f cm", over), step_in_way(in, ledge(30.0)),
+             45.0 + over * in.least_cm / 30.0, 30.0);
+  }
+  // However far it is told to look, 20 m are enough.
+  StepInWayInput far = in;
+  far.range_cm = 1e9f;
+  int looked = 0;
+  none("nothing in 20 m", step_in_way(far, [&looked](const Vec2d &, double &z) {
+         ++looked;
+         z = 0.0;
+         return true;
+       }));
+  check(text("... in %d looks", looked), looked < 4200);
   // The edge of a hole: nothing in view below it.
   const StepInWay hole = step_in_way(in, [](const Vec2d &p, double &z) {
     z = 0.0;
@@ -103,6 +136,21 @@ TEST_CASE("Curb.StopShort.InTheWay") {
                          return true;
                        }),
            55.0, -12.0);
+  // Narrower than the robot, a tyre runs up on it all the same: between the tyres' outer edges, or
+  // under one of them alone.
+  for (const double from : {-28.5, 25.5}) {
+    ahead_is(text("one from %.1f to 28.5 cm across", from),
+             step_in_way(in,
+                         [from](const Vec2d &p, double &z) {
+                           z = p.x() > 100.0 && p.y() > from && p.y() < 28.5 ? 20.0 : 0.0;
+                           return true;
+                         }),
+             55.0, 20.0);
+  }
+  none("one between the wheels", step_in_way(in, [](const Vec2d &p, double &z) {
+         z = p.x() > 100.0 && abs(p.y()) < 22.0 ? 6.0 : 0.0;
+         return true;
+       }));
   none("a curb beside it", step_in_way(in, [](const Vec2d &p, double &z) {
          z = p.y() > 31.0 ? -12.0 : 0.0;
          return true;
@@ -164,6 +212,9 @@ TEST_CASE("Curb.StopShort.RoomToStop") {
   check_equal("at rest: what it stands short of it", stop_room(0.0, 200.0, 0.3, 0.3, 15.0), 15.0,
               1e-9);
   check_equal("backward: the same", stop_room(-80.0, 200.0, 0.3, 0.3, 15.0), 15.0, 1e-9);
+  check_equal("hardly braked", stop_room(20.0, 0.5, 0.0, 0.0, 0.0), 400.0, 1e-9);
+  check_equal("not braked at all: as at 1 cm/s^2", stop_room(20.0, -3.0, 0.0, 0.0, 0.0), 200.0,
+              1e-9);
   // Looked for every 0.1 s, its wheels 0.1 s behind, braking eased in over 0.25 s: it stands no
   // nearer than asked, and not much further off.
   for (const double speed : {20.0, 60.0, 150.0}) {
@@ -249,6 +300,12 @@ TEST_CASE("Curb.StopShort.DriveOn") {
   state_is("let go for 2 s", r.hold(0.0, 2.0), StopShortState::OVERRIDDEN);
   state_is("a push", r.hold(1.0, 0.5, 10.0), StopShortState::OVERRIDDEN);
   state_is("let go for 3.2 s", r.hold(0.0, 3.2), StopShortState::CLEAR);
+  // A stick that gives no number is let go.
+  r.stop.stop();
+  r.hold(0.0, 0.3);
+  check("driven on", r.stop.drive_on());
+  state_is("no number for 2 s", r.hold(std::nan(""), 2.0), StopShortState::OVERRIDDEN);
+  state_is("... for 3.2 s", r.hold(std::nan(""), 1.2), StopShortState::CLEAR);
 
   // By a button, at once.
   r.stop.stop();
