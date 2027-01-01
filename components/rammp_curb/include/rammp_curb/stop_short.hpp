@@ -31,7 +31,7 @@ struct StepInWayInput {
   /** How far ahead of the foremost wheel's centre (cm). */
   float range_cm = 150.0f;
   /** A step lower than this, up or down, is driven over (cm). */
-  float least_cm = 4.0f;
+  float least_cm = 3.0f;
   /** What rises higher than this is no curb (cm) -- a wall, a table, somebody's legs -- and is left
    *  to who drives the robot. However deep it goes down, a drop is one. */
   float most_rise_cm = 40.0f;

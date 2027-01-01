@@ -10,17 +10,17 @@ namespace rammp::curb {
 namespace {
 /** Samples of a way, this far apart (cm); a step is over this many of them, and stays for as many
  *  more. */
-constexpr double kSampleCm = 2.0;
-constexpr int kAcross = 2;
-constexpr int kStays = 3;
-constexpr double kStaysShare = 0.75;
+constexpr double kWaySampleCm = 2.0;
+constexpr int kWayAcross = 2;
+constexpr int kWayStays = 3;
+constexpr double kWayStaysShare = 0.75;
 /** A drop or a rise that does not stay is looked at again this far to either side (cm). */
-constexpr double kBesideCm = 1.0;
-constexpr int kHalvings = 6;
+constexpr double kWayBesideCm = 1.0;
+constexpr int kWayHalvings = 6;
 /** Going slower than this it is at rest (cm/s). */
-constexpr double kRestCmS = 3.0;
+constexpr double kStopShortRestCmS = 3.0;
 
-struct Sample {
+struct WaySample {
   double z = 0.0;
   bool hit = false;
 };
@@ -44,33 +44,35 @@ StepInWay step_in_way(const StepInWayInput &in,
   }
   const double least = max(0.1, static_cast<double>(in.least_cm));
   auto look = [&](double offset, double ahead) {
-    Sample s;
+    WaySample s;
     s.hit = surface_at(in.origin + h * (front + ahead) + side * offset, s.z);
     return s;
   };
-  std::vector<Sample> way;
-  const int last = static_cast<int>(in.range_cm / kSampleCm) + 1;
+  std::vector<WaySample> way;
+  const int last = static_cast<int>(in.range_cm / kWaySampleCm) + 1;
   // The first step along one line: what it finds nearer than what is known already counts.
   auto along = [&](double offset) {
     way.clear();
     auto at = [&](int k) {
       while (k >= static_cast<int>(way.size())) {
-        way.push_back(look(offset, kSampleCm * static_cast<double>(way.size())));
+        way.push_back(look(offset, kWaySampleCm * static_cast<double>(way.size())));
       }
       return way[k];
     };
     // Whether the height at s is a step from one of from.
-    auto steps = [&](const Sample &s, double from) { return !s.hit || abs(s.z - from) >= least; };
+    auto steps = [&](const WaySample &s, double from) {
+      return !s.hit || abs(s.z - from) >= least;
+    };
     // The last two samples of the ground it comes over: what does not stay is none of it.
     int ground[2] = {kNone, kNone};
     for (int k = 0; k <= last; ++k) {
-      if (out.found && kSampleCm * (k - 1) >= out.ahead_cm) {
+      if (out.found && kWaySampleCm * (k - 1) >= out.ahead_cm) {
         return;
       }
-      const Sample there = at(k);
+      const WaySample there = at(k);
       int from_k = kNone;
       for (const int g : ground) {
-        if (g != kNone && from_k == kNone && (g == ground[0] || k - g <= kAcross) &&
+        if (g != kNone && from_k == kNone && (g == ground[0] || k - g <= kWayAcross) &&
             steps(there, at(g).z)) {
           from_k = g;
         }
@@ -82,21 +84,21 @@ StepInWay step_in_way(const StepInWayInput &in,
         }
         continue;
       }
-      const Sample from = at(from_k);
+      const WaySample from = at(from_k);
       // It stays; or it is there beside itself too: a post, a rail. (A slot it rolls over.)
       const double rise = there.z - from.z;
       bool stays = true;
-      for (int m = 1; m <= kStays && stays; ++m) {
-        const Sample s = at(k + m);
+      for (int m = 1; m <= kWayStays && stays; ++m) {
+        const WaySample s = at(k + m);
         stays = there.hit ? s.hit && (s.z - from.z) * rise > 0.0 &&
-                                abs(s.z - from.z) >= kStaysShare * abs(rise)
+                                abs(s.z - from.z) >= kWayStaysShare * abs(rise)
                           : !s.hit || from.z - s.z >= least;
       }
       if (!stays) {
         bool again = false;
         if (there.hit && rise > 0.0) {
-          for (const double beside : {-kBesideCm, kBesideCm}) {
-            const Sample s = look(offset + beside, kSampleCm * k);
+          for (const double beside : {-kWayBesideCm, kWayBesideCm}) {
+            const WaySample s = look(offset + beside, kWaySampleCm * k);
             again = again || (s.hit && s.z - from.z >= least);
           }
         }
@@ -107,8 +109,8 @@ StepInWay step_in_way(const StepInWayInput &in,
       // How high it is once past its face, what is beyond it in view or not.
       double height = there.hit ? rise : 0.0;
       bool seen = there.hit;
-      for (int m = 1; m <= kStays; ++m) {
-        const Sample s = at(k + m);
+      for (int m = 1; m <= kWayStays; ++m) {
+        const WaySample s = at(k + m);
         if (s.hit && (!seen || (stays && (s.z - from.z) * height > 0.0 &&
                                 abs(s.z - from.z) > abs(height)))) {
           height = s.z - from.z;
@@ -119,8 +121,8 @@ StepInWay step_in_way(const StepInWayInput &in,
         return; // a wall: and nothing behind it is in the way before it is
       }
       // Where: between the last sample on the ground before it and the first on the step.
-      double lo = kSampleCm * (k - 1), hi = kSampleCm * k;
-      for (int i = 0; i < kHalvings; ++i) {
+      double lo = kWaySampleCm * (k - 1), hi = kWaySampleCm * k;
+      for (int i = 0; i < kWayHalvings; ++i) {
         const double mid = 0.5 * (lo + hi);
         (steps(look(offset, mid), from.z) ? hi : lo) = mid;
       }
@@ -184,7 +186,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   const double release = clamp(static_cast<double>(stick.release_fraction), 0.0, 1.0);
   const double engage = clamp(static_cast<double>(stick.engage_fraction), release, 1.0);
   const Vec2d heading = unit(tick.heading);
-  rested_ = rested_ || (state_ == StopShortState::STOPPED && abs(tick.speed_cm_s) < kRestCmS);
+  rested_ =
+      rested_ || (state_ == StopShortState::STOPPED && abs(tick.speed_cm_s) < kStopShortRestCmS);
   if (!placed_) {
     // Where it comes to rest; driven on, where that began.
     at_ = tick.at;
