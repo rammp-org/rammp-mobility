@@ -77,7 +77,53 @@ TEST_CASE("Curb.StopShort.InTheWay") {
     }
   }
   none("further off than it looks", step_in_way(in, step_up_at(45.0 + in.range_cm + 1.0, 15.0)));
-  none("behind the front wheels", step_in_way(in, step_up_at(40.0, 15.0)));
+  // An edge just behind the last wheels, which the robot drives away from.
+  for (double behind = 0.05; behind < 9.0; behind += 0.35) {
+    for (const double lower : {-30.0, 15.0}) {
+      none(text("%+.0f cm, %.2f cm behind the last wheels", lower, behind),
+           step_in_way(in, [behind, lower](const Vec2d &p, double &z) {
+             z = p.x() < -45.0 - behind ? lower : 0.0;
+             return true;
+           }));
+    }
+  }
+  // A tyre that hangs over an edge beside it: what it stands on is no step up from what is below it,
+  // for a robot that drives away from it or along it; a step up from there is one.
+  for (const double deg : {0.0, -12.0}) {
+    const StepInWayInput over = robot_at(Vec2d{}, deg);
+    const double edge = xy(over.wheels[5].centre).y() + 1.0; // (the rear right one's centre: 1 cm)
+    const auto beside = [edge](double higher) {
+      return [edge, higher](const Vec2d &p, double &z) {
+        z = p.y() > edge ? -25.0 : p.x() > 60.0 ? higher : 0.0;
+        return true;
+      };
+    };
+    none(text("a rear tyre over an edge beside it, %.0f deg from along it", deg),
+         step_in_way(over, beside(0.0)));
+    const StepInWay up = step_in_way(over, beside(12.0));
+    check(text("... and a step up before it: %+.1f cm", up.height_cm),
+          up.found && abs(up.height_cm - 12.0) < 0.1);
+  }
+  // One that touches something higher beside it: what is ahead of it is seen all the same.
+  for (const double higher : {10.0, 100.0}) {
+    const auto beside = [&](double ahead) {
+      return [ahead, higher](const Vec2d &p, double &z) {
+        z = p.y() > 29.6 ? higher : p.x() > 100.0 && p.y() > 20.0 ? ahead : 0.0;
+        return true;
+      };
+    };
+    for (const double ahead : {-26.0, 8.0}) {
+      const StepInWay got = step_in_way(in, beside(ahead));
+      check(text("%.0f cm beside a tyre, a step of %+.0f cm ahead: %+.1f at %.1f cm", higher, ahead,
+                 got.height_cm, got.ahead_cm),
+            got.found && abs(got.ahead_cm - 55.0) < 0.2 && abs(got.height_cm - ahead) < 0.1);
+    }
+  }
+  // The front wheels up on it or down it already, it is ahead of the next ones; and past them too, of
+  // the last.
+  ahead_is("the front wheels past it", step_in_way(in, step_up_at(40.0, 15.0)), 40.0, 15.0);
+  ahead_is("... and the middle ones", step_in_way(in, step_up_at(-11.0, -15.0)), 34.0, -15.0);
+  none("all of them past it", step_in_way(in, step_up_at(-55.0, -15.0)));
   none("a doorsill of 2.5 cm", step_in_way(in, step_up_at(90.0, 2.5)));
   none("a wall", step_in_way(in, step_up_at(90.0, 200.0)));
   // A curb close before a wall is one: what rises from its top is another step. Its face may take a
@@ -102,6 +148,14 @@ TEST_CASE("Curb.StopShort.InTheWay") {
     ahead_is(text("one of 30 cm, its face %.0f cm", over), step_in_way(in, ledge(30.0)),
              45.0 + over * in.least_cm / 30.0, 30.0);
   }
+  // A rail across of 3 cm, thinner than the samples far on are apart: seen from 60 cm at the latest.
+  for (double at = 50.0; at < 104.0; at += 0.7) {
+    const auto rail = [at](const Vec2d &p, double &z) {
+      z = p.x() > at && p.x() < at + 3.0 ? 8.0 : 0.0;
+      return true;
+    };
+    check(text("a rail %.1f cm ahead", at - 45.0), step_in_way(in, rail).found);
+  }
   // However far it is told to look, 20 m are enough.
   StepInWayInput far = in;
   far.range_cm = 1e9f;
@@ -111,7 +165,7 @@ TEST_CASE("Curb.StopShort.InTheWay") {
          z = 0.0;
          return true;
        }));
-  check(text("... in %d looks", looked), looked < 4200);
+  check(text("... in %d looks", looked), looked < 3700);
   // The edge of a hole: nothing in view below it.
   const StepInWay hole = step_in_way(in, [](const Vec2d &p, double &z) {
     z = 0.0;
@@ -207,6 +261,308 @@ TEST_CASE("Curb.StopShort.NotInTheWay") {
   none("no heading", step_in_way(StepInWayInput{}, step_up_at(90.0, 15.0)));
 }
 
+// Catches: a robot that turns on the spot, or slides to one side, and takes a wheel over an edge beside
+// it unseen; one kept from turning with room to turn; a curb to be crossed taken for what is in the way.
+TEST_CASE("Curb.StopShort.Beside") {
+  const StepInWayInput at = [] {
+    StepInWayInput in = robot_at(Vec2d(0.0, 0.0), 0.0);
+    in.range_cm = 8.0f;
+    return in;
+  }();
+  const double rim = length(Vec2d(45.0, 27.0));
+  for (const double up : {-15.0, 15.0}) {
+    // An edge alongside, to the left (y above 0), so far from the front wheel's middle.
+    for (const double gap : {2.0, 6.0, 16.0, 30.0}) {
+      const auto ground = [&](const Vec2d &p, double &z) {
+        z = p.y() > 27.0 + gap ? up : 0.0;
+        return true;
+      };
+      const StepInWay left = step_beside(at, Vec2d{}, 1.0, Vec2d{}, ground);
+      const StepInWay right = step_beside(at, Vec2d{}, -1.0, Vec2d{}, ground);
+      // Turning left the front left wheel goes that way at 45 in 52.5, and its tyre's side, or its
+      // front, is there before it.
+      check(text("%+.0f cm %.0f cm to the left, turning left: %d (%.1f cm)", up, gap, left.found,
+                 left.ahead_cm),
+            left.found == (gap < 12.0) &&
+                (!left.found || abs(left.ahead_cm - gap * rim / 45.0) < 1.0));
+      // Turning right it is the rear left one.
+      check(text("... turning right: %d (%.1f cm)", right.found, right.ahead_cm),
+            right.found == left.found && abs(right.ahead_cm - left.ahead_cm) < 0.1);
+      check("... sliding there",
+            step_beside(at, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground).found == (gap < 12.0));
+      check("... and the other way",
+            !step_beside(at, Vec2d{}, 0.0, Vec2d(0.0, -1.0), ground).found);
+    }
+  }
+  check("nothing beside it", !step_beside(at, Vec2d{}, 1.0, Vec2d{}, [](const Vec2d &, double &z) {
+                                z = 0.0;
+                                return true;
+                              }).found);
+  {
+    // A lip in the way of the front wheel, and a drop further off in that of the rear one.
+    StepInWayInput down = at;
+    down.range_cm = 40.0f;
+    const auto both = [](const Vec2d &p, double &z) {
+      z = p.x() > 0.0 && p.y() < -32.0 ? 5.0 : p.x() < 0.0 && p.y() > 36.0 ? -20.0 : 0.0;
+      return true;
+    };
+    const StepInWay near = step_beside(down, Vec2d{}, -1.0, Vec2d{}, both);
+    check("the lip first", near.found && near.height_cm > 0.0f);
+    down.drops_only = true;
+    const StepInWay drop = step_beside(down, Vec2d{}, -1.0, Vec2d{}, both);
+    check(text("asked for drops alone, the drop (%+.1f cm)", drop.height_cm),
+          drop.found && abs(drop.height_cm + 20.0) < 0.1);
+    none("... and a lip is none",
+         step_beside(down, Vec2d{}, -1.0, Vec2d{}, [](const Vec2d &p, double &z) {
+           z = p.y() < -32.0 && p.y() > -36.0 ? 5.0 : 0.0;
+           return true;
+         }));
+  }
+  check("no way to go", !step_beside(at, Vec2d{}, 0.0, Vec2d{}, step_up_at(50.0, 15.0)).found);
+
+  // A curb to be crossed, 20 deg off square, with a block in the way of it or without.
+  StepInWayInput to = robot_at(Vec2d(10.0, -20.0), 15.0);
+  to.until_normal = Vec2d(cos(deg_to_rad(35.0)), sin(deg_to_rad(35.0)));
+  to.until_cm = 130.0f;
+  for (const double before : {0.0, 12.0, 30.0}) {
+    const StepInWay got = step_in_way(to, [&](const Vec2d &p, double &z) {
+      const double d = dot(p - to.origin, to.until_normal) - to.until_cm;
+      z = d > 0.0 ? 12.0 : d > -before && d < -before + 4.0 ? 7.0 : 0.0;
+      return true;
+    });
+    if (before > 0.0) {
+      check(text("a block %.0f cm before the curb (%+.0f cm)", before, got.height_cm),
+            got.found && abs(got.height_cm - 7.0) < 0.1);
+    } else {
+      none("the curb itself", got);
+    }
+  }
+}
+
+// Catches: a robot with a wheel over an edge already that is let turn it further out, or is kept from
+// turning it back, or from driving away from there; and one that carries a wheel above level ground taken
+// for it.
+TEST_CASE("Curb.StopShort.Hangs") {
+  // The rear right wheel's centre 2 cm over an edge beside the robot, hanging as high as the others
+  // stand.
+  for (const double lower : {-26.0, -6.0}) {
+    for (const bool view : {true, false}) {
+      const auto ground = [lower, view](const Vec2d &p, double &z) {
+        const bool over = p.y() > (p.x() < 0.0 ? 25.0 : 60.0);
+        z = over ? lower : 0.0;
+        return view || !over;
+      };
+      StepInWayInput in = robot_at(Vec2d{}, 0.0);
+      in.wheels.erase(in.wheels.begin() + 2, in.wheels.begin() + 4); // (no middle ones)
+      in.range_cm = 8.0f;
+      // Turned left, its rear swings out to the right.
+      const StepInWay out = step_beside(in, Vec2d{}, -1.0, Vec2d{}, ground);
+      check(text("%.0f cm%s: turned further out", lower, view ? "" : ", out of view"),
+            out.found && (view ? abs(out.height_cm - lower) < 0.1 : out.out_of_view));
+      none("... and back", step_beside(in, Vec2d{}, 1.0, Vec2d{}, ground));
+      check("... slid further out", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, 1.0), ground).found);
+      none("... and back", step_beside(in, Vec2d{}, 0.0, Vec2d(0.0, -1.0), ground));
+      in.range_cm = 150.0f;
+      none("... driven on ahead", step_in_way(in, ground));
+    }
+  }
+  // The crest of a ramp, the wheels beyond it in the air: no edge.
+  {
+    StepInWayInput in = robot_at(Vec2d{}, 0.0);
+    in.range_cm = 15.0f;
+    const auto crest = [](const Vec2d &p, double &z) {
+      z = -max(0.0, p.x()) * tan(deg_to_rad(10.0));
+      return true;
+    };
+    none("over a crest, turned left", step_beside(in, Vec2d{}, -1.0, Vec2d{}, crest));
+    none("... and right", step_beside(in, Vec2d{}, 1.0, Vec2d{}, crest));
+    in.range_cm = 150.0f;
+    none("... and ahead", step_in_way(in, crest));
+    const StepInWay drop = step_in_way(in, [&](const Vec2d &p, double &z) {
+      crest(p, z);
+      z -= p.x() > 110.0 ? 20.0 : 0.0;
+      return true;
+    });
+    check(
+        text("... and a drop further on, %.1f cm ahead (%+.1f cm)", drop.ahead_cm, drop.height_cm),
+        drop.found && abs(drop.ahead_cm - 65.0) < 0.2 && abs(drop.height_cm + 20.5) < 0.7);
+  }
+  // A wheel carried 6 cm above level ground.
+  StepInWayInput in = robot_at(Vec2d{}, 0.0);
+  in.wheels[5].centre.z(16.0);
+  in.range_cm = 30.0f;
+  const auto level = step_up_at(500.0, 0.0);
+  none("a wheel carried over level ground, turned", step_beside(in, Vec2d{}, 1.0, Vec2d{}, level));
+  none("... and ahead", step_in_way(in, level));
+}
+
+// Catches: driving on over an edge met at an angle taken to be done with some of the wheels not over it
+// yet; or to go on over the next curb.
+TEST_CASE("Curb.StopShort.WayOver") {
+  // (The wheels' centres are 45 cm ahead of and behind the middle and 27 cm to its sides, their tyres
+  // 3 cm more.)
+  const auto edge_at = [](double at, double deg, double height) {
+    const Vec2d normal(cos(deg_to_rad(deg)), sin(deg_to_rad(deg)));
+    return [at, normal, height](const Vec2d &p, double &z) {
+      z = dot(p, normal) - at * normal.x() < 0.0 ? 0.0 : height;
+      return true;
+    };
+  };
+  StepInWayInput in = robot_at(Vec2d{}, 0.0);
+  in.range_cm = 300.0f;
+  for (const double deg : {0.0, 20.0, -45.0, 60.0, -70.0}) {
+    for (const double height : {-20.0, 8.0}) {
+      // To where the far side's rear tyre is over it.
+      const double want = 150.0 + 45.0 + 30.0 * tan(deg_to_rad(abs(deg)));
+      const double got = way_over(in, edge_at(150.0, deg, height));
+      check(text("%+.0f cm, %.0f deg off square: %.1f cm (%.1f)", height, deg, got, want),
+            abs(got - want) < 6.0);
+    }
+  }
+  // Two wheels over it, and the next curb ahead of those.
+  for (const double deg : {0.0, 30.0}) {
+    const auto first = edge_at(20.0, deg, 15.0), second = edge_at(190.0, deg, -15.0);
+    const double want = 20.0 + 45.0 + 30.0 * tan(deg_to_rad(deg));
+    const double got = way_over(in, [&](const Vec2d &p, double &z) {
+      double more = 0.0;
+      first(p, z);
+      second(p, more);
+      z += more;
+      return true;
+    });
+    check(text("one astride, another ahead, %.0f deg: %.1f cm (%.1f)", deg, got, want),
+          abs(got - want) < 6.0);
+  }
+  // On one side only, it is over once that side is.
+  const double one = way_over(in, [](const Vec2d &p, double &z) {
+    z = p.y() > 10.0 && p.x() > 120.0 ? -12.0 : 0.0;
+    return true;
+  });
+  check(text("on one side: %.1f cm", one), abs(one - 165.0) < 3.0);
+  check_equal("nothing there", way_over(in, step_up_at(500.0, 15.0)), 0.0);
+  check_equal("no heading", way_over(StepInWayInput{}, step_up_at(90.0, 15.0)), 0.0);
+}
+
+// Catches: what is in the way of one wheel, seen from another; a joint the robot happens to stand on,
+// or that runs along its way, taken for a step; a drop onto ground that rises again, or behind a
+// post, not seen; a height that is no number.
+TEST_CASE("Curb.StopShort.OneWheel") {
+  // The front wheels further in than the driven ones, 30 cm behind them (RAMMP Gen1's).
+  StepInWayInput in;
+  for (const double side : {-1.0, 1.0}) {
+    for (const Vec2d &p : {Vec2d(75.0, 16.0), Vec2d(45.0, 28.0), Vec2d(-25.0, 11.0)}) {
+      TerrainWheel w;
+      w.radius_cm = p.x() == 45.0 ? 16.0f : 10.0f;
+      w.tyre_width_cm = 6.0f;
+      w.front = p.x() > 70.0;
+      w.centre = Vec3d(p.x(), side * p.y(), w.radius_cm);
+      in.wheels.push_back(w);
+    }
+  }
+  const StepInWay pit = step_in_way(in, [](const Vec2d &p, double &z) {
+    z = p.x() > 67.0 && p.x() < 117.0 && p.y() > 22.0 ? -20.0 : 0.0;
+    return true;
+  });
+  ahead_is("a pit beside the front wheel, in the driven one's way", pit, 22.0, -20.0);
+  check_equal("... that one's", static_cast<double>(pit.tyre_cm), 16.0);
+  const StepInWay block = step_in_way(in, [](const Vec2d &p, double &z) {
+    z = p.x() > 20.0 && p.x() < 30.0 && abs(p.y()) < 10.0 ? 8.0 : 0.0;
+    return true;
+  });
+  ahead_is("a block that the front wheels went astride of", block, 45.0, 8.0);
+  // The two as far ahead: the tyre that is nearer counts.
+  const StepInWay both = step_in_way(in, [](const Vec2d &p, double &z) {
+    z = p.x() > 75.0 + (abs(p.y()) < 22.0 ? 33.0 : 6.0) ? 15.0 : 0.0;
+    return true;
+  });
+  ahead_is("a corner: the driven wheels' part of it", both, 36.0, 15.0);
+  check_equal("... nearer to their tyres", static_cast<double>(both.tyre_cm), 16.0);
+
+  const StepInWayInput at = robot_at(Vec2d(0.0, 0.0), 0.0);
+  // Right across under the front wheels' centres, behind them or ahead; and along the way.
+  for (const double width : {0.4, 1.0, 2.0, 4.0}) {
+    for (double from = 35.0; from < 60.0; from += 0.7) {
+      none(text("a joint of %.1f cm from %.1f cm", width, from),
+           step_in_way(at, [&](const Vec2d &p, double &z) {
+             z = p.x() > from && p.x() < from + width ? -4.0 : 0.0;
+             return true;
+           }));
+    }
+    for (double deg = -12.0; deg <= 12.0; deg += 3.0) {
+      for (double off = 22.0; off < 32.0; off += 0.6) {
+        none(text("one of %.1f cm along the way, %.0f deg round, at %.1f cm", width, deg, off),
+             step_in_way(at, [&](const Vec2d &p, double &z) {
+               const double d =
+                   (p.y() - off) * cos(deg_to_rad(deg)) - (p.x() - 45.0) * sin(deg_to_rad(deg));
+               z = d > 0.0 && d < width ? -4.0 : 0.0;
+               return true;
+             }));
+      }
+    }
+  }
+  // Ground that rises again past the edge; and a gutter at the foot of it.
+  for (const double deg : {0.0, 10.0, 20.0}) {
+    const StepInWay got = step_in_way(at, [deg](const Vec2d &p, double &z) {
+      z = p.x() < 100.0 ? 0.0 : -8.0 + (p.x() - 100.0) * tan(deg_to_rad(deg));
+      return true;
+    });
+    check(text("a drop of 8 cm onto %.0f deg (%.1f cm ahead, %.1f cm)", deg, got.ahead_cm,
+               got.height_cm),
+          got.found && abs(got.ahead_cm - 55.0) < 0.2 && got.height_cm < -7.0);
+  }
+  for (const double width : {2.0, 4.0, 6.0}) {
+    const StepInWay got = step_in_way(at, [width](const Vec2d &p, double &z) {
+      z = p.x() < 100.0 ? 0.0 : p.x() < 100.0 + width ? -60.0 : -15.0;
+      return true;
+    });
+    check(text("a gutter %.0f cm wide at its foot (%.1f cm ahead)", width, got.ahead_cm),
+          got.found && abs(got.ahead_cm - 55.0) < 0.2);
+  }
+  // Behind a leg, or a bar across; but a wall hides what is behind it.
+  for (const double thick : {2.0, 12.0}) {
+    for (const double down : {15.0, 1000.0}) {
+      const StepInWay got = step_in_way(at, [&](const Vec2d &p, double &z) {
+        z = p.x() < 70.0 ? 0.0 : p.x() < 70.0 + thick ? 90.0 : p.x() < 110.0 ? 0.0 : -down;
+        return down < 100.0 || p.x() < 110.0;
+      });
+      check(text("a drop behind something %.0f cm thick (%.1f cm ahead)", thick, got.ahead_cm),
+            got.found && abs(got.ahead_cm - 65.0) < 0.2 && got.out_of_view == (down > 100.0));
+    }
+    const StepInWay foot = step_in_way(at, [&](const Vec2d &p, double &z) {
+      z = p.x() < 70.0 ? 0.0 : p.x() < 70.0 + thick ? 90.0 : -15.0;
+      return true;
+    });
+    check(text("... or at its foot (%.1f cm ahead)", foot.ahead_cm),
+          foot.found && foot.ahead_cm > 24.0 && foot.ahead_cm <= 25.0 + thick + 0.2);
+    for (const double slope : {-12.0, 12.0}) {
+      const StepInWay level = step_in_way(at, [&](const Vec2d &p, double &z) {
+        z = (p.x() > 70.0 && p.x() < 70.0 + thick ? 90.0 : 0.0) + p.x() * tan(deg_to_rad(slope));
+        return true;
+      });
+      none(text("... nor the slope of %.0f deg behind it", slope), level);
+      check("... and nothing hidden", !level.hidden);
+    }
+  }
+  const StepInWay wall = step_in_way(at, [](const Vec2d &p, double &z) {
+    z = p.x() < 70.0 ? 0.0 : p.x() < 100.0 ? 90.0 : -15.0;
+    return true;
+  });
+  none("a wall 30 cm thick", wall);
+  check("... which hides what is behind it", wall.hidden);
+  check("nothing is hidden on open ground", !step_in_way(at, [](const Vec2d &, double &z) {
+                                               z = 0.0;
+                                               return true;
+                                             }).hidden);
+  const double nothing = nan_reading<double>();
+  ahead_is("no number for a height: no ground",
+           step_in_way(at,
+                       [nothing](const Vec2d &p, double &z) {
+                         z = p.x() < 100.0 ? 0.0 : nothing;
+                         return true;
+                       }),
+           55.0, 0.0);
+}
+
 TEST_CASE("Curb.StopShort.RoomToStop") {
   check_equal("at rest: what it stands short of it", stop_room(0.0, 200.0, 0.3, 0.3, 15.0), 15.0,
               1e-9);
@@ -280,9 +636,9 @@ TEST_CASE("Curb.StopShort.DriveOn") {
   check_equal("... and none of it counts", r.stop.get_held_seconds(), 0.0);
   state_is("eased, not let go", r.hold(0.2, 1.0), StopShortState::STOPPED);
   state_is("... and pushed again", r.hold(1.0, 2.0), StopShortState::STOPPED);
-  state_is("let go", r.hold(0.0, 0.2), StopShortState::STOPPED);
+  state_is("let go", r.hold(0.0, 0.35), StopShortState::STOPPED);
   state_is("a short push", r.hold(1.0, 0.8), StopShortState::STOPPED);
-  state_is("let go, and another", (r.hold(0.0, 0.1), r.hold(1.0, 0.8)), StopShortState::STOPPED);
+  state_is("let go, and another", (r.hold(0.0, 0.35), r.hold(1.0, 0.8)), StopShortState::STOPPED);
   state_is("held for a second: on", r.hold(1.0, 0.25), StopShortState::OVERRIDDEN);
   // Looks go on finding it.
   r.stop.stop();
@@ -294,7 +650,7 @@ TEST_CASE("Curb.StopShort.DriveOn") {
   state_is("... and the next one stops it", r.hold(1.0, 3.0), StopShortState::STOPPED);
 
   // Let go for a while on the way, it is over too; for a moment, not.
-  r.hold(0.0, 0.1);
+  r.hold(0.0, 0.35);
   state_is("on again", r.hold(1.0, 1.1), StopShortState::OVERRIDDEN);
   state_is("let go for 2 s", r.hold(0.0, 2.0), StopShortState::OVERRIDDEN);
   state_is("a push", r.hold(1.0, 0.5, 10.0), StopShortState::OVERRIDDEN);
@@ -315,10 +671,118 @@ TEST_CASE("Curb.StopShort.DriveOn") {
   // Still braking, a quick hand does not get past it before it stands.
   Rider quick;
   quick.stop.stop();
-  quick.hold(0.0, 0.05, 80.0);
+  quick.hold(0.0, 0.35, 80.0);
   state_is("let go and pushed while it still brakes", quick.hold(1.0, 1.2, 20.0),
            StopShortState::STOPPED);
+  state_is("... and held on: none of that push counts", quick.hold(1.0, 3.0),
+           StopShortState::STOPPED);
+  quick.hold(0.0, 0.35);
   state_is("a second from there", quick.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  // One reading of no speed is not standing.
+  Rider blind;
+  blind.stop.stop();
+  blind.hold(0.0, 0.35, 60.0);
+  blind.hold(0.0, 0.02, 0.0);
+  state_is("a reading missed on the way", blind.hold(1.0, 1.2, 60.0), StopShortState::STOPPED);
+}
+
+// Catches: a hand that wavers taken for one that lets go, both ways round; a turn on the spot, or
+// another try at the curb from a little further back or better square to it, taken for the word to
+// drive on.
+TEST_CASE("Curb.StopShort.Hand") {
+  // Held all along but for a tick, or a few: that is no letting go.
+  for (const double dip : {0.1, 0.0, -0.3}) {
+    for (const double seconds : {0.017, 0.1, 0.25}) {
+      Rider r;
+      r.stop.stop();
+      r.hold(1.0, 0.3, 80.0);
+      r.hold(dip, seconds, 60.0);
+      r.hold(1.0, 0.5, 20.0);
+      r.hold(1.0, 1.0);
+      r.hold(dip, seconds);
+      state_is(text("held forward, at %.1f for %.2f s twice", dip, seconds), r.hold(1.0, 5.0),
+               StopShortState::STOPPED);
+      r.hold(0.0, 0.4);
+      r.hold(1.0, 0.4);
+      r.hold(dip, seconds);
+      if (seconds < r.stick.release_seconds) {
+        state_is("... let go and held, wavering as much", r.hold(1.0, 0.65),
+                 StopShortState::OVERRIDDEN);
+      }
+    }
+  }
+  // Let go just before the second is up, or aside: what the hand does next does not fill it.
+  for (const double turn : {0.0, 1.0}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.hold(1.0, 0.95);
+    r.tick.turn = turn;
+    state_is(text("held for 0.95 s, then at 0 forward, %.0f to the side", turn),
+             r.hold(0.3 * turn, 2.0), StopShortState::STOPPED);
+  }
+  // A tick as long as letting go takes, the stick at 0 in it: that is one reading. Nor does one tick of a
+  // push last a second.
+  {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.tick.dt = 0.5;
+    r.tick.forward = 0.0;
+    r.stop.step(r.spec, r.stick, r.tick);
+    state_is("at 0 for one long tick", r.hold(1.0, 3.0), StopShortState::STOPPED);
+    r.hold(0.0, 0.4);
+    r.tick.dt = 2.0;
+    r.tick.forward = 1.0;
+    r.stop.step(r.spec, r.stick, r.tick);
+    state_is("let go, and forward for one tick of 2 s", r.stop.get_state(),
+             StopShortState::STOPPED);
+  }
+  // To one side it turns the robot: no word to go forward.
+  for (const double forward : {0.2, 0.3, 0.5}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.tick.turn = 0.95;
+    state_is(text("turning, %.1f forward", forward), r.hold(forward, 3.0), StopShortState::STOPPED);
+    check_equal("... none of it counts", r.stop.get_held_seconds(), 0.0);
+  }
+  // Another try, from where it has been turned to or backed to: that asks for the curb to be crossed
+  // from there. Refused again, the next push says to drive on.
+  for (const double deg : {-8.0, 5.0, 30.0}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.tick.heading = Vec2d(cos(deg_to_rad(deg)), sin(deg_to_rad(deg)));
+    r.hold(0.0, 0.2);
+    state_is(text("turned %.0f deg, and held forward", deg), r.hold(1.0, 3.0),
+             StopShortState::STOPPED);
+    r.hold(0.0, 0.4);
+    state_is("... and once more", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
+  {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(-0.5, 0.4, -20.0);
+    r.hold(0.0, 0.2);
+    state_is("backed 8 cm, and held forward", r.hold(1.0, 3.0), StopShortState::STOPPED);
+    r.hold(0.0, 0.4);
+    state_is("... and once more", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
+  // The same place to within what a robot settles by.
+  {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.tick.at += Vec2d(-2.0, 1.0);
+    r.tick.heading = Vec2d(cos(deg_to_rad(2.0)), sin(deg_to_rad(2.0)));
+    state_is("settled by 2 cm and 2 deg", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
 }
 
 TEST_CASE("Curb.StopShort.Leave") {
@@ -326,23 +790,34 @@ TEST_CASE("Curb.StopShort.Leave") {
   r.stop.stop();
   r.hold(1.0, 1.0, 90.0); // (a long way to stop: it is where it comes to rest that counts)
   r.hold(1.0, 0.5);
-  state_is("backed off 40 cm", r.hold(-0.5, 2.0, -20.0), StopShortState::STOPPED);
-  state_is("backed off 60 cm: over", r.hold(-0.5, 1.0, -20.0), StopShortState::CLEAR);
+  state_is("backed off 10 cm", r.hold(-0.5, 0.5, -20.0), StopShortState::STOPPED);
+  state_is("backed off 14 cm: over", r.hold(-0.5, 0.2, -20.0), StopShortState::CLEAR);
+
+  // Sliding on, down a slope, it is stopped all the same.
+  r.stop.stop();
+  r.hold(1.0, 0.5);
+  state_is("slid on 20 cm", r.hold(0.0, 10.0, 2.0), StopShortState::STOPPED);
+  state_is("backed 14 cm from there: over", r.hold(-0.5, 0.7, -20.0), StopShortState::CLEAR);
 
   r.stop.stop();
   r.hold(1.0, 0.5);
   r.tick.heading = Vec2d(cos(deg_to_rad(40.0)), sin(deg_to_rad(40.0)));
   state_is("turned 40 deg", r.hold(0.0, 0.1), StopShortState::STOPPED);
+  // (There may be more of it that way.)
+  r.tick.heading = Vec2d(cos(deg_to_rad(110.0)), sin(deg_to_rad(110.0)));
+  state_is("turned 110 deg, not looked at", r.hold(0.0, 0.1), StopShortState::STOPPED);
+  r.tick.at += Vec2d(-r.tick.heading.y(), r.tick.heading.x()) * 60.0;
+  state_is("slid 60 cm along it", r.hold(0.0, 0.1), StopShortState::STOPPED);
+  state_is("backed 14 cm from there: over", r.hold(-0.5, 0.7, -20.0), StopShortState::CLEAR);
+  r.stop.stop();
+  r.hold(1.0, 0.5);
   r.stop.clear();
   state_is("a look finds nothing that way", r.stop.get_state(), StopShortState::CLEAR);
-  r.stop.stop();
-  r.hold(0.0, 0.5);
-  r.tick.heading = Vec2d(cos(deg_to_rad(110.0)), sin(deg_to_rad(110.0)));
-  state_is("turned 70 deg from there: over", r.hold(0.0, 0.1), StopShortState::CLEAR);
 
   r.stop.stop();
   r.hold(0.0, 0.5);
   r.hold(1.0, 1.1);
+  state_is("driven on", r.stop.get_state(), StopShortState::OVERRIDDEN);
   r.tick.heading = Vec2d(1.0, 0.0);
   state_is("driving on ends with the way it was given for", r.hold(1.0, 0.1),
            StopShortState::CLEAR);
@@ -351,4 +826,21 @@ TEST_CASE("Curb.StopShort.Leave") {
   r.stop.stop();
   state_is("no number", r.hold(std::numeric_limits<double>::quiet_NaN(), 3.0),
            StopShortState::STOPPED);
+
+  // Nor does a place, a heading or a speed that is no number end it, or keep it going for good.
+  const double none = nan_reading<double>();
+  const Vec2d at = r.tick.at;
+  r.tick.at = Vec2d(none, 0.0);
+  state_is("no place", r.hold(0.0, 0.1), StopShortState::STOPPED);
+  r.tick.at = at;
+  r.tick.heading = Vec2d{};
+  state_is("no heading", r.hold(0.0, 0.1), StopShortState::STOPPED);
+  r.tick.heading = Vec2d(1.0, 0.0);
+  check("driven on", r.stop.drive_on());
+  r.tick.at = Vec2d(none, 0.0);
+  r.hold(1.0, 0.1);
+  r.tick.at = at;
+  state_is("driven on from no place: over all the same", r.hold(1.0, 8.0, 30.0),
+           StopShortState::CLEAR);
+  check("no speed: as much room as there is", stop_room(none, 200.0, 0.3, 0.3, 15.0) > 1000.0);
 }

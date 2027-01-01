@@ -268,14 +268,20 @@ robot.
 **Stop short of a curb that is not crossed.** Where no crossing takes the robot over what is ahead
 (too high, too far off square, nothing to land on), whoever drives it can still be kept from driving
 into it or off it. [`stop_short.hpp`](components/rammp_curb/include/rammp_curb/stop_short.hpp) has
-the three parts:
+the parts:
 
-- `curb::step_in_way()` looks along the outer edges of the robot's tyres for a step, whatever
-  `fit_terrain()` makes of it. Ramps, rough ground and low sills are none, and what rises higher than
-  a curb (a wall, a table) is left to who drives.
+- `curb::step_in_way()` looks along both edges and the middle of every tyre for a step, whatever
+  `fit_terrain()` makes of it. Ramps, rough ground, joints and low sills are none, and what rises
+  higher than a curb (a wall, a table) is left to who drives. `curb::step_beside()` does the same for
+  a robot that turns on the spot or slides sideways: short of a step at an angle, turning can take a
+  wheel over it.
 - `curb::stop_room()` is how far ahead of it the robot has to begin to brake.
+- `curb::way_over()` is how far it then has to go until all of it is over that step, on the far side of
+  an edge met at an angle too.
 - `curb::StopShort` keeps the stop. The rider can turn and back away; or let go, and hold the stick
-  forward for a second, and the robot drives on. The push that brought it there does not count.
+  forward for a second with the robot standing where it was, and it drives on. The push that brought
+  it there does not count, nor does a stick that drops out for less than 0.3 s, nor the first push
+  after the robot has been turned or moved: that asks for the curb to be crossed from there.
 
 ## Watching a crossing
 
