@@ -809,14 +809,16 @@ void Check::timing(const PlanModel &m) {
   };
   for (int i = 0; i < n; ++i) {
     const WheelPlan &w = plan_.wheels[i];
-    if (w.s_lift_start < from_s_) {
+    // (Up already from where it is looked at, its landing is still to come.)
+    const bool lifts = w.s_lift_start >= from_s_, lands = w.s_land >= from_s_;
+    if (!lifts && !lands) {
       continue;
     }
     const WheelMove g = wheel_move(in_, m, i, w.d_up, w.d_down, paths);
     // (Its window by the plan's own paths, a sample or two either side for how they were found.)
     const double early = g.k_up * ds_ - w.s_clear, late = w.s_land - g.k_down * ds_;
-    if (early < -2.0 * ds_ || early > kMostWindowPadCm || late < -2.0 * ds_ ||
-        late > kMostWindowPadCm) {
+    if ((lifts && (early < -2.0 * ds_ || early > kMostWindowPadCm)) ||
+        (lands && (late < -2.0 * ds_ || late > kMostWindowPadCm))) {
       wrong(text("the '%s' wheel is in its window from %.1f to %.1f cm, not from %.1f to %.1f",
                  name(i), g.k_up * ds_, g.k_down * ds_, w.s_clear, w.s_land));
       continue;
@@ -826,7 +828,7 @@ void Check::timing(const PlanModel &m) {
     for (int k = clamp(round_to_int(g.s_drop_from / ds_), 0, g.k_down); k <= g.k_down; ++k) {
       landing = max(landing, v[k]);
     }
-    if (!w.held_from_start) {
+    if (lifts && !w.held_from_start) {
       if (const std::uint32_t missing = landings_needed(in_, m, plan_, i) & ~w.must_be_down_mask) {
         wrong(text("the '%s' wheel's lift does not wait for landings it needs (%x)", name(i),
                    missing));
@@ -875,6 +877,9 @@ void Check::timing(const PlanModel &m) {
                    "%.2f",
                    name(i), w.s_lift_start, ahead, w.t_lift));
       }
+    }
+    if (!lands) {
+      continue;
     }
     const double needs = landing_seconds(g, landing, m.preload(i), t_, ds_);
     const double has = seconds(w.s_land, w.s_down);

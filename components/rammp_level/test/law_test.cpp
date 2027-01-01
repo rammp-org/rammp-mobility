@@ -2958,6 +2958,20 @@ TEST_CASE("Level.Law.AnAttitudeThatStaysAwayIsSaidInTime") {
     check(text("asked to be said after %.1f s: said after %.2f", after, frames * kFrame),
           abs(frames * kFrame - after) <= 2.0 * kFrame);
   }
+  // To be said at once: when it is gone, not while it is there.
+  Toy toy(12.0);
+  toy.tuning.measurement_loss_seconds = 0.0;
+  toy.ground_deg = Vec2(3.0, 0.0);
+  bool lost = false;
+  for (int frame = 0; frame < 300; ++frame) {
+    lost = lost || toy.step(kFrame).status == Status::ATTITUDE_LOST;
+  }
+  check_not("with no time to wait: lost while it is read", lost);
+  check(text("... levelled on it (%+.2f deg left)", toy.attitude().x()),
+        abs(toy.attitude().x()) < 0.5);
+  toy.readable = false;
+  toy.step(kFrame);
+  check("... and lost as soon as it is not", toy.step(kFrame).status == Status::ATTITUDE_LOST);
 }
 
 // Catches: an attitude nobody has given taken for level: a robot whose sensor was never connected

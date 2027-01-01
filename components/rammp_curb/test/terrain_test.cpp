@@ -761,6 +761,28 @@ TEST_CASE("Curb.Terrain.Fit.GutterPan") {
   }
 }
 
+TEST_CASE("Curb.Terrain.Refuse.SomethingPastWhereAnotherLaneSees") {
+  // Met at an angle, one lane sees further onto the far side than the next: a pole there, short of
+  // what the robot needs, is in its way though the other's view ends before it.
+  TestGround g = angled(25.0);
+  Terrain t;
+  std::string why;
+  TerrainFitInput in = stand_robot(g, Vec2d{}, 0.0);
+  in.far_depth_need = FarDepthNeed{90.0f, 50.0f, 60.0f};
+  in.detect_range_cm = 300.0f;
+  check(text("with nothing there it is taken on (%s)", why), fit(g, in, t, why));
+  check_not("... its end not in view", t.far_depth_observed);
+  const double seen = t.far_depth_cm;
+  const Vec2d n = unit(Vec2d(std::cos(deg_to_rad(25.0)), std::sin(deg_to_rad(25.0))));
+  const double y = 15.0, past = seen + 5.0;
+  const double x = g.edge_at.x() + (past - y * n.y()) / n.x();
+  g.bumps.push_back({Vec2d(x, y - 4.0), Vec2d(x + 5.0, y + 4.0), 90.0});
+  check_not(text("a pole %.0f cm past the edge, %.0f of it in view on every lane: refused (%s)",
+                 past, seen, why),
+            fit(g, in, t, why));
+  check(text("... for that: %s", why), why.find("something stands") != std::string::npos);
+}
+
 TEST_CASE("Curb.Terrain.Fit.LastSamplesMissing") {
   // The last samples of a lane have too few after them to say whether the ground ends there.
   int tried = 0;
