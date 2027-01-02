@@ -261,6 +261,40 @@ TEST_CASE("Curb.StopShort.NotInTheWay") {
   none("no heading", step_in_way(StepInWayInput{}, step_up_at(90.0, 15.0)));
 }
 
+// Catches: a robot that backs, its heading given the other way round, looked along from the wrong wheels.
+TEST_CASE("Curb.StopShort.Behind") {
+  for (const double height : {-25.0, -4.0, 4.0, 15.0}) {
+    for (const double deg : {-50.0, 0.0, 20.0}) {
+      const Vec2d normal(-cos(deg_to_rad(deg)), sin(deg_to_rad(deg)));
+      const auto ground = [=](const Vec2d &p, double &z) {
+        z = dot(p, normal) > 90.0 ? height : 0.0;
+        return true;
+      };
+      StepInWayInput in = robot_at(Vec2d{}, 0.0);
+      in.wheels[0].radius_cm = in.wheels[1].radius_cm = 14.0f; // (its front ones)
+      in.range_cm = 200.0f;
+      none(text("%+.0f cm behind it, %.0f deg off square: looked ahead", height, deg),
+           step_in_way(in, ground));
+      in.heading = in.heading * -1.0;
+      const StepInWay got = step_in_way(in, ground);
+      double first = 1.0e9, last = 0.0;
+      for (const TerrainWheel &w : in.wheels) {
+        for (const double side : {-0.5, 0.0, 0.5}) {
+          const Vec2d p = xy(w.centre) + Vec2d(0.0, side * w.tyre_width_cm);
+          const double ahead = (90.0 - dot(p, normal)) / -normal.x();
+          first = min(first, ahead);
+          last = max(last, ahead);
+        }
+      }
+      ahead_is("... and behind", got, first, height);
+      check(text("... from its rear wheels: a tyre %.0f cm ahead", got.tyre_cm),
+            got.tyre_cm == 10.0f);
+      const double over = way_over(in, ground);
+      check(text("... all of it over after %.1f cm (%.1f)", over, last), abs(over - last) < 1.0);
+    }
+  }
+}
+
 // Catches: a robot that turns on the spot, or slides to one side, and takes a wheel over an edge beside
 // it unseen; one kept from turning with room to turn; a curb to be crossed taken for what is in the way.
 TEST_CASE("Curb.StopShort.Beside") {
@@ -903,6 +937,36 @@ TEST_CASE("Curb.StopShort.Hand") {
     r.hold(0.0, 0.4);
     state_is("... and once more", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
   }
+  // Pulled back where it cannot go (something is behind it), and pushed forward straight from there: the
+  // stick has not been let go. By way of the middle it has.
+  for (const double back : {-0.3, -1.0}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.hold(back, 0.6);
+    state_is(text("pulled back at %.1f, and straight forward", back), r.hold(1.0, 3.0),
+             StopShortState::STOPPED);
+    r.hold(back, 0.6);
+    r.hold(0.0, 0.2);
+    state_is("... hardly in the middle", r.hold(1.0, 3.0), StopShortState::STOPPED);
+    r.hold(back, 0.6);
+    r.hold(0.0, 0.35);
+    state_is("... let go, and then forward", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
+  // Nor pulled back in the middle of the push that was to say it, for less time than letting go takes.
+  for (const double seconds : {0.2, 0.25}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.hold(1.0, 0.4);
+    r.hold(-1.0, seconds);
+    state_is(text("let go, pushed, pulled back for %.2f s and pushed", seconds), r.hold(1.0, 3.0),
+             StopShortState::STOPPED);
+    r.hold(0.0, 0.4);
+    state_is("... let go, and then forward", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
   // The same place to within what a robot settles by.
   {
     Rider r;
@@ -928,6 +992,21 @@ TEST_CASE("Curb.StopShort.Leave") {
   r.hold(1.0, 0.5);
   state_is("slid on 20 cm", r.hold(0.0, 10.0, 2.0), StopShortState::STOPPED);
   state_is("backed 14 cm from there: over", r.hold(-0.5, 0.7, -20.0), StopShortState::CLEAR);
+
+  // Pulled back as it is stopped, it goes through a stand in a tick or two, and is off: over all the same.
+  r.stop.stop();
+  r.hold(1.0, 0.1, 60.0);
+  r.hold(-1.0, 0.1, 20.0);
+  state_is("back at once, 6 cm", r.hold(-1.0, 0.1, -60.0), StopShortState::STOPPED);
+  state_is("... and 15 cm: over", r.hold(-1.0, 0.15, -60.0), StopShortState::CLEAR);
+  // So a push somewhere else is the first one there.
+  r.stop.stop();
+  r.hold(1.0, 0.1, 60.0);
+  r.hold(-1.0, 0.15, -60.0);
+  r.hold(0.0, 0.5);
+  state_is("back at once 9 cm, let go, and held forward", r.hold(1.0, 3.0),
+           StopShortState::STOPPED);
+  r.stop.clear();
 
   r.stop.stop();
   r.hold(1.0, 0.5);
