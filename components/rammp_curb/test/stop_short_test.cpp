@@ -993,6 +993,21 @@ TEST_CASE("Curb.StopShort.Leave") {
   state_is("slid on 20 cm", r.hold(0.0, 10.0, 2.0), StopShortState::STOPPED);
   state_is("backed 14 cm from there: over", r.hold(-0.5, 0.7, -20.0), StopShortState::CLEAR);
 
+  // Pulled back as it is stopped, it goes through a stand in a tick or two, and is off: over all the same.
+  r.stop.stop();
+  r.hold(1.0, 0.1, 60.0);
+  r.hold(-1.0, 0.1, 20.0);
+  state_is("back at once, 6 cm", r.hold(-1.0, 0.1, -60.0), StopShortState::STOPPED);
+  state_is("... and 15 cm: over", r.hold(-1.0, 0.15, -60.0), StopShortState::CLEAR);
+  // So a push somewhere else is the first one there.
+  r.stop.stop();
+  r.hold(1.0, 0.1, 60.0);
+  r.hold(-1.0, 0.15, -60.0);
+  r.hold(0.0, 0.5);
+  state_is("back at once 9 cm, let go, and held forward", r.hold(1.0, 3.0),
+           StopShortState::STOPPED);
+  r.stop.clear();
+
   r.stop.stop();
   r.hold(1.0, 0.5);
   r.tick.heading = Vec2d(cos(deg_to_rad(40.0)), sin(deg_to_rad(40.0)));
