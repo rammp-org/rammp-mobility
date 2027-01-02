@@ -954,6 +954,19 @@ TEST_CASE("Curb.StopShort.Hand") {
     r.hold(0.0, 0.35);
     state_is("... let go, and then forward", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
   }
+  // Nor pulled back in the middle of the push that was to say it, for less time than letting go takes.
+  for (const double seconds : {0.2, 0.25}) {
+    Rider r;
+    r.stop.stop();
+    r.hold(1.0, 1.0);
+    r.hold(0.0, 0.4);
+    r.hold(1.0, 0.4);
+    r.hold(-1.0, seconds);
+    state_is(text("let go, pushed, pulled back for %.2f s and pushed", seconds), r.hold(1.0, 3.0),
+             StopShortState::STOPPED);
+    r.hold(0.0, 0.4);
+    state_is("... let go, and then forward", r.hold(1.0, 1.05), StopShortState::OVERRIDDEN);
+  }
   // The same place to within what a robot settles by.
   {
     Rider r;
